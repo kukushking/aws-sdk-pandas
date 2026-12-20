@@ -1,26 +1,36 @@
 """Amazon Glue Catalog Module."""
 
-from awswrangler.catalog._add import add_column, add_csv_partitions, add_parquet_partitions  # noqa
-from awswrangler.catalog._create import (  # noqa
+from awswrangler.catalog._add import (
+    add_column,
+    add_csv_partitions,
+    add_json_partitions,
+    add_orc_partitions,
+    add_parquet_partitions,
+)
+from awswrangler.catalog._create import (
     _create_csv_table,
+    _create_json_table,
     _create_parquet_table,
     create_csv_table,
     create_database,
+    create_json_table,
+    create_orc_table,
     create_parquet_table,
     overwrite_table_parameters,
     upsert_table_parameters,
 )
-from awswrangler.catalog._delete import (  # noqa
+from awswrangler.catalog._delete import (
     delete_all_partitions,
     delete_column,
     delete_database,
     delete_partitions,
     delete_table_if_exists,
 )
-from awswrangler.catalog._get import (  # noqa
+from awswrangler.catalog._get import (
     _get_table_input,
     databases,
     get_columns_comments,
+    get_columns_parameters,
     get_connection,
     get_csv_partitions,
     get_databases,
@@ -37,10 +47,11 @@ from awswrangler.catalog._get import (  # noqa
     table,
     tables,
 )
-from awswrangler.catalog._utils import (  # noqa
+from awswrangler.catalog._utils import (
     does_table_exist,
     drop_duplicated_columns,
     extract_athena_types,
+    rename_duplicated_columns,
     sanitize_column_name,
     sanitize_dataframe_columns_names,
     sanitize_table_name,
@@ -49,24 +60,31 @@ from awswrangler.catalog._utils import (  # noqa
 __all__ = [
     "add_column",
     "add_csv_partitions",
+    "add_json_partitions",
     "add_parquet_partitions",
+    "add_orc_partitions",
     "does_table_exist",
     "delete_column",
     "drop_duplicated_columns",
     "extract_athena_types",
+    "rename_duplicated_columns",
     "sanitize_column_name",
     "sanitize_dataframe_columns_names",
     "sanitize_table_name",
     "_create_csv_table",
     "_create_parquet_table",
+    "_create_json_table",
     "create_csv_table",
     "create_database",
     "create_parquet_table",
+    "create_orc_table",
+    "create_json_table",
     "overwrite_table_parameters",
     "upsert_table_parameters",
     "_get_table_input",
     "databases",
     "get_columns_comments",
+    "get_columns_parameters",
     "get_connection",
     "get_csv_partitions",
     "get_databases",

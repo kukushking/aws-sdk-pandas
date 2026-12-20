@@ -1,55 +1,107 @@
 """Amazon S3 Copy Module (PRIVATE)."""
 
+from __future__ import annotations
+
+import itertools
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Literal
 
 import boto3
 from boto3.s3.transfer import TransferConfig
 
 from awswrangler import _utils, exceptions
+from awswrangler._distributed import engine
+from awswrangler._executor import _BaseExecutor, _get_executor
+from awswrangler.distributed.ray import ray_get
 from awswrangler.s3._delete import delete_objects
 from awswrangler.s3._fs import get_botocore_valid_kwargs
 from awswrangler.s3._list import list_objects
 
+if TYPE_CHECKING:
+    from mypy_boto3_s3 import S3Client
+    from mypy_boto3_s3.type_defs import CopySourceTypeDef
+
 _logger: logging.Logger = logging.getLogger(__name__)
 
 
+@engine.dispatch_on_engine
 def _copy_objects(
-    batch: List[Tuple[str, str]],
-    use_threads: bool,
-    boto3_session: boto3.Session,
-    s3_additional_kwargs: Optional[Dict[str, Any]],
+    s3_client: "S3Client" | None,
+    batch: list[tuple[str, str]],
+    use_threads: bool | int,
+    s3_additional_kwargs: dict[str, Any] | None,
 ) -> None:
-    _logger.debug("len(batch): %s", len(batch))
-    client_s3: boto3.client = _utils.client(service_name="s3", session=boto3_session)
-    resource_s3: boto3.resource = _utils.resource(service_name="s3", session=boto3_session)
-    if s3_additional_kwargs is None:
-        boto3_kwargs: Optional[Dict[str, Any]] = None
-    else:
-        boto3_kwargs = get_botocore_valid_kwargs(function_name="copy_object", s3_additional_kwargs=s3_additional_kwargs)
+    _logger.debug("Copying %s objects", len(batch))
+    s3_client = s3_client if s3_client else _utils.client(service_name="s3")
     for source, target in batch:
         source_bucket, source_key = _utils.parse_path(path=source)
-        copy_source: Dict[str, str] = {"Bucket": source_bucket, "Key": source_key}
+        copy_source: CopySourceTypeDef = {"Bucket": source_bucket, "Key": source_key}
         target_bucket, target_key = _utils.parse_path(path=target)
-        resource_s3.meta.client.copy(
+        s3_client.copy(
             CopySource=copy_source,
             Bucket=target_bucket,
             Key=target_key,
-            SourceClient=client_s3,
-            ExtraArgs=boto3_kwargs,
-            Config=TransferConfig(num_download_attempts=10, use_threads=use_threads),
+            ExtraArgs=s3_additional_kwargs,
+            Config=TransferConfig(num_download_attempts=10, use_threads=use_threads),  # type: ignore[arg-type]
         )
 
 
+def _copy(
+    batches: list[list[tuple[str, str]]],
+    use_threads: bool | int,
+    boto3_session: boto3.Session | None,
+    s3_additional_kwargs: dict[str, Any] | None,
+) -> None:
+    s3_client = _utils.client(service_name="s3", session=boto3_session)
+    if s3_additional_kwargs is None:
+        boto3_kwargs: dict[str, Any] | None = None
+    else:
+        boto3_kwargs = get_botocore_valid_kwargs(function_name="copy_object", s3_additional_kwargs=s3_additional_kwargs)
+    executor: _BaseExecutor = _get_executor(use_threads=use_threads)
+    ray_get(
+        executor.map(
+            _copy_objects,
+            s3_client,
+            batches,
+            itertools.repeat(use_threads),
+            itertools.repeat(boto3_kwargs),
+        )
+    )
+
+
+def _list_objects_non_recursive(path: str, boto3_session: boto3.Session | None) -> list[str]:
+    # Keys directly under this prefix only. Delimiter="/" keeps partition folders out of the listing.
+    s3_client = _utils.client(service_name="s3", session=boto3_session)
+    bucket, key = _utils.parse_path(path=path)
+    prefix = key if (not key or key.endswith("/")) else f"{key}/"
+    paginator = s3_client.get_paginator("list_objects_v2")
+    paths: list[str] = []
+    for page in paginator.paginate(
+        Bucket=bucket,
+        Prefix=prefix,
+        Delimiter="/",
+        PaginationConfig={"PageSize": 1000},
+    ):
+        for content in page.get("Contents") or []:
+            obj_key: str = content["Key"]
+            if obj_key.endswith("/"):
+                continue
+            paths.append(f"s3://{bucket}/{obj_key}")
+    return paths
+
+
+@_utils.validate_distributed_kwargs(
+    unsupported_kwargs=["boto3_session"],
+)
 def merge_datasets(
     source_path: str,
     target_path: str,
-    mode: str = "append",
+    mode: Literal["append", "overwrite", "overwrite_partitions"] = "append",
     ignore_empty: bool = False,
-    use_threads: bool = True,
-    boto3_session: Optional[boto3.Session] = None,
-    s3_additional_kwargs: Optional[Dict[str, Any]] = None,
-) -> List[str]:
+    use_threads: bool | int = True,
+    boto3_session: boto3.Session | None = None,
+    s3_additional_kwargs: dict[str, Any] | None = None,
+) -> list[str]:
     """Merge a source dataset into a target dataset.
 
     This function accepts Unix shell-style wildcards in the source_path argument.
@@ -71,28 +123,26 @@ def merge_datasets(
 
     Parameters
     ----------
-    source_path : str,
+    source_path
         S3 Path for the source directory.
-    target_path : str,
+    target_path
         S3 Path for the target directory.
-    mode: str, optional
+    mode
         ``append`` (Default), ``overwrite``, ``overwrite_partitions``.
-    ignore_empty: bool
+    ignore_empty
         Ignore files with 0 bytes.
-    use_threads : bool
+    use_threads
         True to enable concurrent requests, False to disable multiple threads.
         If enabled os.cpu_count() will be used as the max number of threads.
-    boto3_session : boto3.Session(), optional
+        If integer is provided, specified number is used.
+    boto3_session
         Boto3 Session. The default boto3 session will be used if boto3_session receive None.
-    s3_additional_kwargs : Optional[Dict[str, Any]]
-        Forward to botocore requests. Valid parameters: "ACL", "Metadata", "ServerSideEncryption", "StorageClass",
-        "SSECustomerAlgorithm", "SSECustomerKey", "SSEKMSKeyId", "SSEKMSEncryptionContext", "Tagging",
-        "RequestPayer", "ExpectedBucketOwner".
+    s3_additional_kwargs
+        Forwarded to botocore requests.
         e.g. s3_additional_kwargs={'ServerSideEncryption': 'aws:kms', 'SSEKMSKeyId': 'YOUR_KMS_KEY_ARN'}
 
     Returns
     -------
-    List[str]
         List of new objects paths.
 
     Examples
@@ -124,79 +174,88 @@ def merge_datasets(
     """
     source_path = source_path[:-1] if source_path[-1] == "/" else source_path
     target_path = target_path[:-1] if target_path[-1] == "/" else target_path
-    session: boto3.Session = _utils.ensure_session(session=boto3_session)
 
-    paths: List[str] = list_objects(path=f"{source_path}/", ignore_empty=ignore_empty, boto3_session=session)
-    _logger.debug("len(paths): %s", len(paths))
+    paths: list[str] = list_objects(path=f"{source_path}/", ignore_empty=ignore_empty, boto3_session=boto3_session)
     if len(paths) < 1:
         return []
 
     if mode == "overwrite":
         _logger.debug("Deleting to overwrite: %s/", target_path)
-        delete_objects(path=f"{target_path}/", use_threads=use_threads, boto3_session=session)
+        delete_objects(path=f"{target_path}/", use_threads=use_threads, boto3_session=boto3_session)
     elif mode == "overwrite_partitions":
-        paths_wo_prefix: List[str] = [x.replace(f"{source_path}/", "") for x in paths]
-        paths_wo_filename: List[str] = [f"{x.rpartition('/')[0]}/" for x in paths_wo_prefix]
-        partitions_paths: List[str] = list(set(paths_wo_filename))
-        target_partitions_paths = [f"{target_path}/{x}" for x in partitions_paths]
-        for path in target_partitions_paths:
+        prefix = f"{source_path}/"
+        paths_wo_prefix: list[str] = [x[len(prefix) :] if x.startswith(prefix) else x for x in paths]
+        partitions_paths: set[str] = set()
+        has_root_files = False
+        for x in paths_wo_prefix:
+            folder = x.rpartition("/")[0]
+            if folder:
+                partitions_paths.add(f"{target_path}/{folder}/")
+            else:
+                has_root_files = True
+        for path in partitions_paths:
             _logger.debug("Deleting to overwrite_partitions: %s", path)
-            delete_objects(path=path, use_threads=use_threads, boto3_session=session)
+            delete_objects(path=path, use_threads=use_threads, boto3_session=boto3_session)
+        if has_root_files:
+            root_objects = _list_objects_non_recursive(path=f"{target_path}/", boto3_session=boto3_session)
+            if root_objects:
+                _logger.debug("Deleting root objects to overwrite_partitions: %s", root_objects)
+                delete_objects(path=root_objects, use_threads=use_threads, boto3_session=boto3_session)
     elif mode != "append":
         raise exceptions.InvalidArgumentValue(f"{mode} is a invalid mode option.")
 
-    new_objects: List[str] = copy_objects(
+    new_objects: list[str] = copy_objects(
         paths=paths,
         source_path=source_path,
         target_path=target_path,
         use_threads=use_threads,
-        boto3_session=session,
+        boto3_session=boto3_session,
         s3_additional_kwargs=s3_additional_kwargs,
     )
-    _logger.debug("len(new_objects): %s", len(new_objects))
     return new_objects
 
 
+@_utils.validate_distributed_kwargs(
+    unsupported_kwargs=["boto3_session"],
+)
 def copy_objects(
-    paths: List[str],
+    paths: list[str],
     source_path: str,
     target_path: str,
-    replace_filenames: Optional[Dict[str, str]] = None,
-    use_threads: bool = True,
-    boto3_session: Optional[boto3.Session] = None,
-    s3_additional_kwargs: Optional[Dict[str, Any]] = None,
-) -> List[str]:
+    replace_filenames: dict[str, str] | None = None,
+    use_threads: bool | int = True,
+    boto3_session: boto3.Session | None = None,
+    s3_additional_kwargs: dict[str, Any] | None = None,
+) -> list[str]:
     """Copy a list of S3 objects to another S3 directory.
 
     Note
     ----
     In case of `use_threads=True` the number of threads
-    that will be spawned will be gotten from os.cpu_count().
+    that will be spawned will be gotten from `os.cpu_count()`.
 
     Parameters
     ----------
-    paths : List[str]
-        List of S3 objects paths (e.g. [s3://bucket/dir0/key0, s3://bucket/dir0/key1]).
-    source_path : str,
+    paths
+        List of S3 objects paths (e.g. ``["s3://bucket/dir0/key0", "s3://bucket/dir0/key1"]``).
+    source_path
         S3 Path for the source directory.
-    target_path : str,
+    target_path
         S3 Path for the target directory.
-    replace_filenames : Dict[str, str], optional
-        e.g. {"old_name.csv": "new_name.csv", "old_name2.csv": "new_name2.csv"}
-    use_threads : bool
+    replace_filenames
+        e.g. ``{"old_name.csv": "new_name.csv", "old_name2.csv": "new_name2.csv"}``
+    use_threads
         True to enable concurrent requests, False to disable multiple threads.
-        If enabled os.cpu_count() will be used as the max number of threads.
-    boto3_session : boto3.Session(), optional
+        If enabled ``os.cpu_count()`` will be used as the max number of threads.
+        If integer is provided, specified number is used.
+    boto3_session
         Boto3 Session. The default boto3 session will be used if boto3_session receive None.
-    s3_additional_kwargs : Optional[Dict[str, Any]]
-        Forward to botocore requests. Valid parameters: "ACL", "Metadata", "ServerSideEncryption", "StorageClass",
-        "SSECustomerAlgorithm", "SSECustomerKey", "SSEKMSKeyId", "SSEKMSEncryptionContext", "Tagging",
-        "RequestPayer", "ExpectedBucketOwner".
-        e.g. s3_additional_kwargs={'ServerSideEncryption': 'aws:kms', 'SSEKMSKeyId': 'YOUR_KMS_KEY_ARN'}
+    s3_additional_kwargs
+        Forwarded to botocore requests.
+        e.g. ``s3_additional_kwargs={'ServerSideEncryption': 'aws:kms', 'SSEKMSKeyId': 'YOUR_KMS_KEY_ARN'}``
 
     Returns
     -------
-    List[str]
         List of new objects paths.
 
     Examples
@@ -226,19 +285,17 @@ def copy_objects(
     ["s3://bucket1/dir1/key0", "s3://bucket1/dir1/key1"]
 
     """
-    _logger.debug("len(paths): %s", len(paths))
     if len(paths) < 1:
         return []
     source_path = source_path[:-1] if source_path[-1] == "/" else source_path
     target_path = target_path[:-1] if target_path[-1] == "/" else target_path
-    session: boto3.Session = _utils.ensure_session(session=boto3_session)
-    batch: List[Tuple[str, str]] = []
-    new_objects: List[str] = []
+    batch: list[tuple[str, str]] = []
+    new_objects: list[str] = []
     for path in paths:
         path_wo_prefix: str = path.replace(f"{source_path}/", "")
         path_final: str = f"{target_path}/{path_wo_prefix}"
         if replace_filenames is not None:
-            parts: List[str] = path_final.rsplit(sep="/", maxsplit=1)
+            parts: list[str] = path_final.rsplit(sep="/", maxsplit=1)
             if len(parts) == 2:
                 path_wo_filename: str = parts[0]
                 filename: str = parts[1]
@@ -248,8 +305,11 @@ def copy_objects(
                     path_final = f"{path_wo_filename}/{new_filename}"
         new_objects.append(path_final)
         batch.append((path, path_final))
-    _logger.debug("len(new_objects): %s", len(new_objects))
-    _copy_objects(
-        batch=batch, use_threads=use_threads, boto3_session=session, s3_additional_kwargs=s3_additional_kwargs
+    _logger.debug("Creating %s new objects", len(new_objects))
+    _copy(
+        batches=_utils.chunkify(lst=batch, max_length=1_000),
+        use_threads=use_threads,
+        boto3_session=boto3_session,
+        s3_additional_kwargs=s3_additional_kwargs,
     )
     return new_objects

@@ -1,35 +1,37 @@
 """Amazon DynamoDB Delete Module (PRIVATE)."""
 
+from __future__ import annotations
+
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import boto3
+from boto3.dynamodb.types import TypeSerializer
 
-from ._utils import _validate_items, get_table
+from awswrangler import _utils
+from awswrangler._config import apply_configs
+
+from ._utils import _TableBatchWriter, _validate_items
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
 
+@apply_configs
 def delete_items(
-    items: List[Dict[str, Any]],
+    items: list[dict[str, Any]],
     table_name: str,
-    boto3_session: Optional[boto3.Session] = None,
+    boto3_session: boto3.Session | None = None,
 ) -> None:
     """Delete all items in the specified DynamoDB table.
 
     Parameters
     ----------
-    items : List[Dict[str, Any]]
+    items
         List which contains the items that will be deleted.
-    table_name : str
+    table_name
         Name of the Amazon DynamoDB table.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 Session will be used if boto3_session receive None.
-
-    Returns
-    -------
-    None
-        None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Examples
     --------
@@ -41,11 +43,18 @@ def delete_items(
     ...     table_name='table'
     ... )
     """
-    _logger.debug("Deleting items from DynamoDB table")
+    _logger.debug("Deleting items from DynamoDB table %s", table_name)
 
-    dynamodb_table = get_table(table_name=table_name, boto3_session=boto3_session)
-    _validate_items(items=items, dynamodb_table=dynamodb_table)
-    table_keys = [schema["AttributeName"] for schema in dynamodb_table.key_schema]
-    with dynamodb_table.batch_writer() as writer:
+    dynamodb_client = _utils.client(service_name="dynamodb", session=boto3_session)
+    serializer = TypeSerializer()
+
+    key_schema = dynamodb_client.describe_table(TableName=table_name)["Table"]["KeySchema"]
+    _validate_items(items=items, key_schema=key_schema)
+
+    table_keys = [schema["AttributeName"] for schema in key_schema]
+
+    with _TableBatchWriter(table_name, dynamodb_client) as writer:
         for item in items:
-            writer.delete_item(Key={key: item[key] for key in table_keys})
+            writer.delete_item(
+                key={key: serializer.serialize(item[key]) for key in table_keys},
+            )

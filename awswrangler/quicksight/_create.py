@@ -1,18 +1,29 @@
 """Amazon QuickSight Create Module."""
 
+from __future__ import annotations
+
 import logging
 import uuid
-from typing import Any, Dict, List, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, TypeVar, Union, cast
 
 import boto3
 
 from awswrangler import _utils, exceptions, sts
-from awswrangler.quicksight._get_list import get_data_source_arn, get_dataset_id, list_users
-from awswrangler.quicksight._utils import extract_athena_query_columns, extract_athena_table_columns
+from awswrangler.quicksight._get_list import get_data_source_arn, get_dataset_id, list_groups, list_users
+from awswrangler.quicksight._utils import (
+    _QuicksightPrincipalList,
+    extract_athena_query_columns,
+    extract_athena_table_columns,
+)
+
+if TYPE_CHECKING:
+    from mypy_boto3_quicksight.type_defs import GroupTypeDef, UserTypeDef
+
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
-_ALLOWED_ACTIONS: Dict[str, Dict[str, List[str]]] = {
+
+_ALLOWED_ACTIONS: dict[str, dict[str, list[str]]] = {
     "data_source": {
         "allowed_to_use": [
             "quicksight:DescribeDataSource",
@@ -52,32 +63,42 @@ _ALLOWED_ACTIONS: Dict[str, Dict[str, List[str]]] = {
 }
 
 
-def _usernames_to_arns(user_names: List[str], all_users: List[Dict[str, Any]]) -> List[str]:
-    return [cast(str, u["Arn"]) for u in all_users if u.get("UserName") in user_names]
+def _groupnames_to_arns(group_names: set[str], all_groups: list["GroupTypeDef"]) -> list[str]:
+    return [u["Arn"] for u in all_groups if u.get("GroupName") in group_names]
 
 
-def _generate_permissions(
+def _usernames_to_arns(user_names: set[str], all_users: list["UserTypeDef"]) -> list[str]:
+    return [u["Arn"] for u in all_users if u.get("UserName") in user_names]
+
+
+_PrincipalTypeDef = TypeVar("_PrincipalTypeDef", "UserTypeDef", "GroupTypeDef")
+
+
+def _generate_permissions_base(
     resource: str,
     namespace: str,
     account_id: str,
-    boto3_session: boto3.Session,
-    allowed_to_use: Optional[List[str]] = None,
-    allowed_to_manage: Optional[List[str]] = None,
-) -> List[Dict[str, Union[str, List[str]]]]:
-    permissions: List[Dict[str, Union[str, List[str]]]] = []
+    boto3_session: boto3.Session | None,
+    allowed_to_use: list[str] | None,
+    allowed_to_manage: list[str] | None,
+    principal_names_to_arns_func: Callable[[set[str], list[_PrincipalTypeDef]], list[str]],
+    list_principals: Callable[[str, str, boto3.Session | None], list[dict[str, Any]]],
+) -> list[dict[str, str | list[str]]]:
+    permissions: list[dict[str, str | list[str]]] = []
     if (allowed_to_use is None) and (allowed_to_manage is None):
         return permissions
 
-    # Forcing same user not be in both lists at the same time.
-    if (allowed_to_use is not None) and (allowed_to_manage is not None):
-        allowed_to_use = list(set(allowed_to_use) - set(allowed_to_manage))
+    allowed_to_use_set = set(allowed_to_use) if allowed_to_use else None
+    allowed_to_manage_set = set(allowed_to_manage) if allowed_to_manage else None
 
-    all_users: List[Dict[str, Any]] = list_users(
-        namespace=namespace, account_id=account_id, boto3_session=boto3_session
-    )
+    # Forcing same principal not be in both lists at the same time.
+    if (allowed_to_use_set is not None) and (allowed_to_manage_set is not None):
+        allowed_to_use_set = allowed_to_use_set - allowed_to_manage_set
 
-    if allowed_to_use is not None:
-        allowed_arns: List[str] = _usernames_to_arns(user_names=allowed_to_use, all_users=all_users)
+    all_principals = cast(List[_PrincipalTypeDef], list_principals(namespace, account_id, boto3_session))
+
+    if allowed_to_use_set is not None:
+        allowed_arns: list[str] = principal_names_to_arns_func(allowed_to_use_set, all_principals)
         permissions += [
             {
                 "Principal": arn,
@@ -85,8 +106,8 @@ def _generate_permissions(
             }
             for arn in allowed_arns
         ]
-    if allowed_to_manage is not None:
-        allowed_arns = _usernames_to_arns(user_names=allowed_to_manage, all_users=all_users)
+    if allowed_to_manage_set is not None:
+        allowed_arns = principal_names_to_arns_func(allowed_to_manage_set, all_principals)
         permissions += [
             {
                 "Principal": arn,
@@ -97,27 +118,83 @@ def _generate_permissions(
     return permissions
 
 
+def _generate_permissions(
+    resource: str,
+    namespace: str,
+    account_id: str,
+    boto3_session: boto3.Session | None,
+    allowed_users_to_use: list[str] | None = None,
+    allowed_groups_to_use: list[str] | None = None,
+    allowed_users_to_manage: list[str] | None = None,
+    allowed_groups_to_manage: list[str] | None = None,
+) -> list[dict[str, str | list[str]]]:
+    permissions_users = _generate_permissions_base(
+        resource=resource,
+        namespace=namespace,
+        account_id=account_id,
+        boto3_session=boto3_session,
+        allowed_to_use=allowed_users_to_use,
+        allowed_to_manage=allowed_users_to_manage,
+        principal_names_to_arns_func=_usernames_to_arns,
+        list_principals=list_users,
+    )
+
+    permissions_groups = _generate_permissions_base(
+        resource=resource,
+        namespace=namespace,
+        account_id=account_id,
+        boto3_session=boto3_session,
+        allowed_to_use=allowed_groups_to_use,
+        allowed_to_manage=allowed_groups_to_manage,
+        principal_names_to_arns_func=_groupnames_to_arns,
+        list_principals=list_groups,
+    )
+
+    return permissions_users + permissions_groups
+
+
 def _generate_transformations(
-    rename_columns: Optional[Dict[str, str]], cast_columns_types: Optional[Dict[str, str]]
-) -> List[Dict[str, Dict[str, Any]]]:
-    trans: List[Dict[str, Dict[str, Any]]] = []
+    rename_columns: dict[str, str] | None,
+    cast_columns_types: dict[str, str] | None,
+    tag_columns: dict[str, list[dict[str, Any]]] | None,
+) -> list[dict[str, dict[str, Any]]]:
+    trans: list[dict[str, dict[str, Any]]] = []
     if rename_columns is not None:
         for k, v in rename_columns.items():
             trans.append({"RenameColumnOperation": {"ColumnName": k, "NewColumnName": v}})
     if cast_columns_types is not None:
         for k, v in cast_columns_types.items():
             trans.append({"CastColumnTypeOperation": {"ColumnName": k, "NewColumnType": v.upper()}})
+    if tag_columns is not None:
+        for k, tags in tag_columns.items():
+            trans.append({"TagColumnOperation": {"ColumnName": k, "Tags": tags}})
     return trans
+
+
+_AllowedType = Optional[Union[List[str], _QuicksightPrincipalList]]
+
+
+def _get_principal_names(principals: _AllowedType, type: Literal["users", "groups"]) -> list[str] | None:
+    if principals is None:
+        return None
+
+    if isinstance(principals, list):
+        if type == "users":
+            return principals
+        else:
+            return None
+
+    return principals.get(type)
 
 
 def create_athena_data_source(
     name: str,
     workgroup: str = "primary",
-    allowed_to_use: Optional[List[str]] = None,
-    allowed_to_manage: Optional[List[str]] = None,
-    tags: Optional[Dict[str, str]] = None,
-    account_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
+    allowed_to_use: _AllowedType = None,
+    allowed_to_manage: _AllowedType = None,
+    tags: dict[str, str] | None = None,
+    account_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
     namespace: str = "default",
 ) -> None:
     """Create a QuickSight data source pointing to an Athena/Workgroup.
@@ -129,44 +206,44 @@ def create_athena_data_source(
 
     Parameters
     ----------
-    name : str
+    name
         Data source name.
-    workgroup : str
+    workgroup
         Athena workgroup.
-    tags : Dict[str, str], optional
+    tags
         Key/Value collection to put on the Cluster.
-        e.g. {"foo": "boo", "bar": "xoo"})
-    allowed_to_use : optional
-        List of principals that will be allowed to see and use the data source.
-        e.g. ["John"]
-    allowed_to_manage : optional
-        List of principals that will be allowed to see, use, update and delete the data source.
-        e.g. ["Mary"]
-    account_id : str, optional
+        e.g. ```{"foo": "boo", "bar": "xoo"})```
+    allowed_to_use
+        Dictionary containing usernames and groups that will be allowed to see and
+        use the data.
+        e.g. ```{"users": ["john", "Mary"], "groups": ["engineering", "customers"]}```
+        Alternatively, if a list of string is passed,
+        it will be interpreted as a list of usernames only.
+    allowed_to_manage
+        Dictionary containing usernames and groups that will be allowed to see, use,
+        update and delete the data source.
+        e.g. ```{"users": ["Mary"], "groups": ["engineering"]}```
+        Alternatively, if a list of string is passed,
+        it will be interpreted as a list of usernames only.
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
-    namespace : str
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
+    namespace
         The namespace. Currently, you should set this to default.
-
-    Returns
-    -------
-    None
-        None.
 
     Examples
     --------
     >>> import awswrangler as wr
     >>> wr.quicksight.create_athena_data_source(
     ...     name="...",
-    ...     allowed_to_manage=["john"]
+    ...     allowed_to_manage=["john"],
     ... )
     """
-    session: boto3.Session = _utils.ensure_session(session=boto3_session)
-    client: boto3.client = _utils.client(service_name="quicksight", session=session)
+    client = _utils.client(service_name="quicksight", session=boto3_session)
     if account_id is None:
-        account_id = sts.get_account_id(boto3_session=session)
-    args: Dict[str, Any] = {
+        account_id = sts.get_account_id(boto3_session=boto3_session)
+    args: dict[str, Any] = {
         "AwsAccountId": account_id,
         "DataSourceId": name,
         "Name": name,
@@ -174,39 +251,42 @@ def create_athena_data_source(
         "DataSourceParameters": {"AthenaParameters": {"WorkGroup": workgroup}},
         "SslProperties": {"DisableSsl": True},
     }
-    permissions: List[Dict[str, Union[str, List[str]]]] = _generate_permissions(
+    permissions: list[dict[str, str | list[str]]] = _generate_permissions(
         resource="data_source",
-        account_id=account_id,
-        boto3_session=session,
-        allowed_to_use=allowed_to_use,
-        allowed_to_manage=allowed_to_manage,
         namespace=namespace,
+        account_id=account_id,
+        boto3_session=boto3_session,
+        allowed_users_to_use=_get_principal_names(allowed_to_use, "users"),
+        allowed_users_to_manage=_get_principal_names(allowed_to_manage, "users"),
+        allowed_groups_to_use=_get_principal_names(allowed_to_use, "groups"),
+        allowed_groups_to_manage=_get_principal_names(allowed_to_manage, "groups"),
     )
     if permissions:
         args["Permissions"] = permissions
     if tags is not None:
-        _tags: List[Dict[str, str]] = [{"Key": k, "Value": v} for k, v in tags.items()]
+        _tags: list[dict[str, str]] = [{"Key": k, "Value": v} for k, v in tags.items()]
         args["Tags"] = _tags
     client.create_data_source(**args)
 
 
 def create_athena_dataset(
     name: str,
-    database: Optional[str] = None,
-    table: Optional[str] = None,
-    sql: Optional[str] = None,
-    sql_name: str = "CustomSQL",
-    data_source_name: Optional[str] = None,
-    data_source_arn: Optional[str] = None,
-    import_mode: str = "DIRECT_QUERY",
-    allowed_to_use: Optional[List[str]] = None,
-    allowed_to_manage: Optional[List[str]] = None,
+    database: str | None = None,
+    table: str | None = None,
+    sql: str | None = None,
+    sql_name: str | None = None,
+    data_source_name: str | None = None,
+    data_source_arn: str | None = None,
+    import_mode: Literal["SPICE", "DIRECT_QUERY"] = "DIRECT_QUERY",
+    allowed_to_use: _AllowedType = None,
+    allowed_to_manage: _AllowedType = None,
     logical_table_alias: str = "LogicalTable",
-    rename_columns: Optional[Dict[str, str]] = None,
-    cast_columns_types: Optional[Dict[str, str]] = None,
-    tags: Optional[Dict[str, str]] = None,
-    account_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
+    rename_columns: dict[str, str] | None = None,
+    cast_columns_types: dict[str, str] | None = None,
+    tag_columns: dict[str, list[dict[str, Any]]] | None = None,
+    tags: dict[str, str] | None = None,
+    account_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
     namespace: str = "default",
 ) -> str:
     """Create a QuickSight dataset.
@@ -226,49 +306,57 @@ def create_athena_dataset(
 
     Parameters
     ----------
-    name : str
+    name
         Dataset name.
-    database : str
+    database
         Athena's database name.
-    table : str
+    table
         Athena's table name.
-    sql : str
+    sql
         Use a SQL query to define your table.
-    sql_name : str
+    sql_name
         Query name.
-    data_source_name : str, optional
+    data_source_name
         QuickSight data source name.
-    data_source_arn : str, optional
+    data_source_arn
         QuickSight data source ARN.
-    import_mode : str
+    import_mode
         Indicates whether you want to import the data into SPICE.
-        'SPICE'|'DIRECT_QUERY'
-    tags : Dict[str, str], optional
+    tags
         Key/Value collection to put on the Cluster.
-        e.g. {"foo": "boo", "bar": "xoo"})
-    allowed_to_use : optional
-        List of usernames that will be allowed to see and use the data source.
-        e.g. ["john", "Mary"]
-    allowed_to_manage : optional
-        List of usernames that will be allowed to see, use, update and delete the data source.
-        e.g. ["Mary"]
-    logical_table_alias : str
+        e.g. {"foo": "boo", "bar": "xoo"}
+    allowed_to_use
+        Dictionary containing usernames and groups that will be allowed to see and
+        use the data.
+        e.g. ```{"users": ["john", "Mary"], "groups": ["engineering", "customers"]}```
+        Alternatively, if a list of string is passed,
+        it will be interpreted as a list of usernames only.
+    allowed_to_manage
+        Dictionary containing usernames and groups that will be allowed to see, use,
+        update and delete the data source.
+        e.g. ```{"users": ["Mary"], "groups": ["engineering"]}```
+        Alternatively, if a list of string is passed,
+        it will be interpreted as a list of usernames only.
+    logical_table_alias
         A display name for the logical table.
-    rename_columns : Dict[str, str], optional
+    rename_columns
         Dictionary to map column renames. e.g. {"old_name": "new_name", "old_name2": "new_name2"}
-    cast_columns_types : Dict[str, str], optional
+    cast_columns_types
         Dictionary to map column casts. e.g. {"col_name": "STRING", "col_name2": "DECIMAL"}
         Valid types: 'STRING'|'INTEGER'|'DECIMAL'|'DATETIME'
-    account_id : str, optional
+    tag_columns
+        Dictionary to map column tags.
+        e.g. {"col_name": [{ "ColumnGeographicRole": "CITY" }],"col_name2": [{ "ColumnDescription": { "Text": "description" }}]}
+        Valid geospatial roles: 'COUNTRY'|'STATE'|'COUNTY'|'CITY'|'POSTCODE'|'LONGITUDE'|'LATITUDE'
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
-    namespace : str
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
+    namespace
         The namespace. Currently, you should set this to default.
 
     Returns
     -------
-    str
         Dataset ID.
 
     Examples
@@ -279,7 +367,7 @@ def create_athena_dataset(
     ...     database="..."
     ...     table="..."
     ...     data_source_name="..."
-    ...     allowed_to_manage=["Mary"]
+    ...     allowed_to_manage=["Mary"],
     ... )
     """
     if (data_source_name is None) and (data_source_arn is None):
@@ -291,23 +379,22 @@ def create_athena_dataset(
             "If you provide sql argument, please include the database name inside the sql statement."
             "Do NOT pass in with database argument."
         )
-    session: boto3.Session = _utils.ensure_session(session=boto3_session)
-    client: boto3.client = _utils.client(service_name="quicksight", session=session)
+    client = _utils.client(service_name="quicksight", session=boto3_session)
     if account_id is None:
-        account_id = sts.get_account_id(boto3_session=session)
+        account_id = sts.get_account_id(boto3_session=boto3_session)
     if (data_source_arn is None) and (data_source_name is not None):
-        data_source_arn = get_data_source_arn(name=data_source_name, account_id=account_id, boto3_session=session)
+        data_source_arn = get_data_source_arn(name=data_source_name, account_id=account_id, boto3_session=boto3_session)
     if sql is not None:
-        physical_table: Dict[str, Dict[str, Any]] = {
+        physical_table: dict[str, dict[str, Any]] = {
             "CustomSql": {
                 "DataSourceArn": data_source_arn,
-                "Name": sql_name,
+                "Name": sql_name if sql_name else f"CustomSQL-{uuid.uuid4().hex[:8]}",
                 "SqlQuery": sql,
                 "Columns": extract_athena_query_columns(
                     sql=sql,
-                    data_source_arn=data_source_arn,  # type: ignore
+                    data_source_arn=data_source_arn,  # type: ignore[arg-type]
                     account_id=account_id,
-                    boto3_session=session,
+                    boto3_session=boto3_session,
                 ),
             }
         }
@@ -318,15 +405,15 @@ def create_athena_dataset(
                 "Schema": database,
                 "Name": table,
                 "InputColumns": extract_athena_table_columns(
-                    database=database,  # type: ignore
-                    table=table,  # type: ignore
-                    boto3_session=session,
+                    database=database,  # type: ignore[arg-type]
+                    table=table,  # type: ignore[arg-type]
+                    boto3_session=boto3_session,
                 ),
             }
         }
     table_uuid: str = uuid.uuid4().hex
     dataset_id: str = uuid.uuid4().hex
-    args: Dict[str, Any] = {
+    args: dict[str, Any] = {
         "AwsAccountId": account_id,
         "DataSetId": dataset_id,
         "Name": name,
@@ -334,57 +421,59 @@ def create_athena_dataset(
         "PhysicalTableMap": {table_uuid: physical_table},
         "LogicalTableMap": {table_uuid: {"Alias": logical_table_alias, "Source": {"PhysicalTableId": table_uuid}}},
     }
-    trans: List[Dict[str, Dict[str, Any]]] = _generate_transformations(
-        rename_columns=rename_columns, cast_columns_types=cast_columns_types
+    trans: list[dict[str, dict[str, Any]]] = _generate_transformations(
+        rename_columns=rename_columns, cast_columns_types=cast_columns_types, tag_columns=tag_columns
     )
     if trans:
         args["LogicalTableMap"][table_uuid]["DataTransforms"] = trans
-    permissions: List[Dict[str, Union[str, List[str]]]] = _generate_permissions(
+
+    permissions: list[dict[str, str | list[str]]] = _generate_permissions(
         resource="dataset",
-        account_id=account_id,
-        boto3_session=session,
-        allowed_to_use=allowed_to_use,
-        allowed_to_manage=allowed_to_manage,
         namespace=namespace,
+        account_id=account_id,
+        boto3_session=boto3_session,
+        allowed_users_to_use=_get_principal_names(allowed_to_use, "users"),
+        allowed_users_to_manage=_get_principal_names(allowed_to_manage, "users"),
+        allowed_groups_to_use=_get_principal_names(allowed_to_use, "groups"),
+        allowed_groups_to_manage=_get_principal_names(allowed_to_manage, "groups"),
     )
     if permissions:
         args["Permissions"] = permissions
     if tags is not None:
-        _tags: List[Dict[str, str]] = [{"Key": k, "Value": v} for k, v in tags.items()]
+        _tags: list[dict[str, str]] = [{"Key": k, "Value": v} for k, v in tags.items()]
         args["Tags"] = _tags
     client.create_data_set(**args)
     return dataset_id
 
 
 def create_ingestion(
-    dataset_name: Optional[str] = None,
-    dataset_id: Optional[str] = None,
-    ingestion_id: Optional[str] = None,
-    account_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
+    dataset_name: str | None = None,
+    dataset_id: str | None = None,
+    ingestion_id: str | None = None,
+    account_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
 ) -> str:
     """Create and starts a new SPICE ingestion on a dataset.
 
     Note
     ----
-    You must pass ``dataset_name`` OR ``dataset_id`` argument.
+    You must pass **dataset_name** OR **dataset_id** argument.
 
     Parameters
     ----------
-    dataset_name : str, optional
+    dataset_name
         Dataset name.
-    dataset_id : str, optional
+    dataset_id
         Dataset ID.
-    ingestion_id : str, optional
+    ingestion_id
         Ingestion ID.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    str
         Ingestion ID
 
     Examples
@@ -392,17 +481,17 @@ def create_ingestion(
     >>> import awswrangler as wr
     >>> status = wr.quicksight.create_ingestion("my_dataset")
     """
-    session: boto3.Session = _utils.ensure_session(session=boto3_session)
     if account_id is None:
-        account_id = sts.get_account_id(boto3_session=session)
+        account_id = sts.get_account_id(boto3_session=boto3_session)
     if (dataset_name is None) and (dataset_id is None):
         raise exceptions.InvalidArgument("You must pass a not None dataset_name or dataset_id argument.")
     if (dataset_id is None) and (dataset_name is not None):
-        dataset_id = get_dataset_id(name=dataset_name, account_id=account_id, boto3_session=session)
+        dataset_id = get_dataset_id(name=dataset_name, account_id=account_id, boto3_session=boto3_session)
     if ingestion_id is None:
         ingestion_id = uuid.uuid4().hex
-    client: boto3.client = _utils.client(service_name="quicksight", session=session)
-    response: Dict[str, Any] = client.create_ingestion(
-        DataSetId=dataset_id, IngestionId=ingestion_id, AwsAccountId=account_id
-    )
-    return cast(str, response["IngestionId"])
+
+    client = _utils.client(service_name="quicksight", session=boto3_session)
+    dataset_id = cast(str, dataset_id)
+
+    response = client.create_ingestion(DataSetId=dataset_id, IngestionId=ingestion_id, AwsAccountId=account_id)
+    return response["IngestionId"]

@@ -4,8 +4,10 @@ Amazon QuickSight List and Get Module.
 List and Get MUST be together to avoid circular dependency.
 """
 
+from __future__ import annotations
+
 import logging
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable
 
 import boto3
 
@@ -17,18 +19,17 @@ _logger: logging.Logger = logging.getLogger(__name__)
 def _list(
     func_name: str,
     attr_name: str,
-    account_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
+    account_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
     **kwargs: Any,
-) -> List[Dict[str, Any]]:
-    session: boto3.Session = _utils.ensure_session(session=boto3_session)
+) -> list[dict[str, Any]]:
     if account_id is None:
-        account_id = sts.get_account_id(boto3_session=session)
-    client: boto3.client = _utils.client(service_name="quicksight", session=session)
-    func: Callable[..., Dict[str, Any]] = getattr(client, func_name)
-    response: Dict[str, Any] = func(AwsAccountId=account_id, **kwargs)
-    next_token: str = response.get("NextToken", None)
-    result: List[Dict[str, Any]] = response[attr_name]
+        account_id = sts.get_account_id(boto3_session=boto3_session)
+    client = _utils.client(service_name="quicksight", session=boto3_session)
+    func: Callable[..., dict[str, Any]] = getattr(client, func_name)
+    response: dict[str, Any] = func(AwsAccountId=account_id, **kwargs)
+    next_token: str | None = response.get("NextToken", None)
+    result: list[dict[str, Any]] = response[attr_name]
     while next_token is not None:
         response = func(AwsAccountId=account_id, NextToken=next_token, **kwargs)
         next_token = response.get("NextToken", None)
@@ -36,21 +37,18 @@ def _list(
     return result
 
 
-def list_dashboards(
-    account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> List[Dict[str, Any]]:
+def list_dashboards(account_id: str | None = None, boto3_session: boto3.Session | None = None) -> list[dict[str, Any]]:
     """List dashboards in an AWS account.
 
     Parameters
     ----------
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[Dict[str, Any]]
         Dashboards.
 
     Examples
@@ -66,21 +64,18 @@ def list_dashboards(
     )
 
 
-def list_datasets(
-    account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> List[Dict[str, Any]]:
+def list_datasets(account_id: str | None = None, boto3_session: boto3.Session | None = None) -> list[dict[str, Any]]:
     """List all QuickSight datasets summaries.
 
     Parameters
     ----------
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[Dict[str, Any]]
         Datasets summaries.
 
     Examples
@@ -94,20 +89,19 @@ def list_datasets(
 
 
 def list_data_sources(
-    account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> List[Dict[str, Any]]:
+    account_id: str | None = None, boto3_session: boto3.Session | None = None
+) -> list[dict[str, Any]]:
     """List all QuickSight Data sources summaries.
 
     Parameters
     ----------
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[Dict[str, Any]]
         Data sources summaries.
 
     Examples
@@ -120,21 +114,18 @@ def list_data_sources(
     )
 
 
-def list_templates(
-    account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> List[Dict[str, Any]]:
+def list_templates(account_id: str | None = None, boto3_session: boto3.Session | None = None) -> list[dict[str, Any]]:
     """List all QuickSight templates.
 
     Parameters
     ----------
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[Dict[str, Any]]
         Templates summaries.
 
     Examples
@@ -150,25 +141,24 @@ def list_templates(
 def list_group_memberships(
     group_name: str,
     namespace: str = "default",
-    account_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-) -> List[Dict[str, Any]]:
+    account_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> list[dict[str, Any]]:
     """List all QuickSight Group memberships.
 
     Parameters
     ----------
-    group_name : str
+    group_name
         The name of the group that you want to see a membership list of.
-    namespace : str
+    namespace
         The namespace. Currently, you should set this to default .
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[Dict[str, Any]]
         Group memberships.
 
     Examples
@@ -187,22 +177,21 @@ def list_group_memberships(
 
 
 def list_groups(
-    namespace: str = "default", account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> List[Dict[str, Any]]:
+    namespace: str = "default", account_id: str | None = None, boto3_session: boto3.Session | None = None
+) -> list[dict[str, Any]]:
     """List all QuickSight Groups.
 
     Parameters
     ----------
-    namespace : str
+    namespace
         The namespace. Currently, you should set this to default .
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[Dict[str, Any]]
         Groups.
 
     Examples
@@ -220,28 +209,27 @@ def list_groups(
 
 
 def list_iam_policy_assignments(
-    status: Optional[str] = None,
+    status: str | None = None,
     namespace: str = "default",
-    account_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-) -> List[Dict[str, Any]]:
+    account_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> list[dict[str, Any]]:
     """List IAM policy assignments in the current Amazon QuickSight account.
 
     Parameters
     ----------
-    status : str, optional
+    status
         The status of the assignments.
         'ENABLED'|'DRAFT'|'DISABLED'
-    namespace : str
+    namespace
         The namespace. Currently, you should set this to default .
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[Dict[str, Any]]
         IAM policy assignments.
 
     Examples
@@ -249,7 +237,7 @@ def list_iam_policy_assignments(
     >>> import awswrangler as wr
     >>> assigns = wr.quicksight.list_iam_policy_assignments()
     """
-    args: Dict[str, Any] = {
+    args: dict[str, Any] = {
         "func_name": "list_iam_policy_assignments",
         "attr_name": "IAMPolicyAssignments",
         "account_id": account_id,
@@ -264,9 +252,9 @@ def list_iam_policy_assignments(
 def list_iam_policy_assignments_for_user(
     user_name: str,
     namespace: str = "default",
-    account_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-) -> List[Dict[str, Any]]:
+    account_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> list[dict[str, Any]]:
     """List all the IAM policy assignments.
 
     Including the Amazon Resource Names (ARNs) for the IAM policies assigned
@@ -274,18 +262,17 @@ def list_iam_policy_assignments_for_user(
 
     Parameters
     ----------
-    user_name : str
+    user_name
         The name of the user.
-    namespace : str
+    namespace
         The namespace. Currently, you should set this to default .
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[Dict[str, Any]]
         IAM policy assignments.
 
     Examples
@@ -306,25 +293,24 @@ def list_iam_policy_assignments_for_user(
 def list_user_groups(
     user_name: str,
     namespace: str = "default",
-    account_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-) -> List[Dict[str, Any]]:
+    account_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> list[dict[str, Any]]:
     """List the Amazon QuickSight groups that an Amazon QuickSight user is a member of.
 
     Parameters
     ----------
-    user_name: str:
+    user_name
         The Amazon QuickSight user name that you want to list group memberships for.
-    namespace : str
+    namespace
         The namespace. Currently, you should set this to default .
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[Dict[str, Any]]
         Groups.
 
     Examples
@@ -343,22 +329,21 @@ def list_user_groups(
 
 
 def list_users(
-    namespace: str = "default", account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> List[Dict[str, Any]]:
+    namespace: str = "default", account_id: str | None = None, boto3_session: boto3.Session | None = None
+) -> list[dict[str, Any]]:
     """Return a list of all of the Amazon QuickSight users belonging to this account.
 
     Parameters
     ----------
-    namespace : str
+    namespace
         The namespace. Currently, you should set this to default.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[Dict[str, Any]]
         Groups.
 
     Examples
@@ -376,27 +361,26 @@ def list_users(
 
 
 def list_ingestions(
-    dataset_name: Optional[str] = None,
-    dataset_id: Optional[str] = None,
-    account_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-) -> List[Dict[str, Any]]:
+    dataset_name: str | None = None,
+    dataset_id: str | None = None,
+    account_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> list[dict[str, Any]]:
     """List the history of SPICE ingestions for a dataset.
 
     Parameters
     ----------
-    dataset_name : str, optional
+    dataset_name
         Dataset name.
-    dataset_id : str, optional
+    dataset_id
         The ID of the dataset used in the ingestion.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[Dict[str, Any]]
         IAM policy assignments.
 
     Examples
@@ -406,11 +390,10 @@ def list_ingestions(
     """
     if (dataset_name is None) and (dataset_id is None):
         raise exceptions.InvalidArgument("You must pass a not None name or dataset_id argument.")
-    session: boto3.Session = _utils.ensure_session(session=boto3_session)
     if account_id is None:
-        account_id = sts.get_account_id(boto3_session=session)
+        account_id = sts.get_account_id(boto3_session=boto3_session)
     if (dataset_id is None) and (dataset_name is not None):
-        dataset_id = get_dataset_id(name=dataset_name, account_id=account_id, boto3_session=session)
+        dataset_id = get_dataset_id(name=dataset_name, account_id=account_id, boto3_session=boto3_session)
     return _list(
         func_name="list_ingestions",
         attr_name="Ingestions",
@@ -422,12 +405,12 @@ def list_ingestions(
 
 def _get_ids(
     name: str,
-    func: Callable[..., List[Dict[str, Any]]],
+    func: Callable[..., list[dict[str, Any]]],
     attr_name: str,
-    account_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-) -> List[str]:
-    ids: List[str] = []
+    account_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> list[str]:
+    ids: list[str] = []
     for item in func(account_id=account_id, boto3_session=boto3_session):
         if item["Name"] == name:
             ids.append(item[attr_name])
@@ -436,12 +419,12 @@ def _get_ids(
 
 def _get_id(
     name: str,
-    func: Callable[..., List[Dict[str, Any]]],
+    func: Callable[..., list[dict[str, Any]]],
     attr_name: str,
-    account_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
+    account_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
 ) -> str:
-    ids: List[str] = _get_ids(
+    ids: list[str] = _get_ids(
         name=name, func=func, attr_name=attr_name, account_id=account_id, boto3_session=boto3_session
     )
     if len(ids) == 0:
@@ -456,8 +439,8 @@ def _get_id(
 
 
 def get_dashboard_ids(
-    name: str, account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> List[str]:
+    name: str, account_id: str | None = None, boto3_session: boto3.Session | None = None
+) -> list[str]:
     """Get QuickSight dashboard IDs given a name.
 
     Note
@@ -467,17 +450,16 @@ def get_dashboard_ids(
 
     Parameters
     ----------
-    name : str
+    name
         Dashboard name.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[str]
-        Dashboad IDs.
+        Dashboard IDs.
 
     Examples
     --------
@@ -489,22 +471,21 @@ def get_dashboard_ids(
     )
 
 
-def get_dashboard_id(name: str, account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None) -> str:
+def get_dashboard_id(name: str, account_id: str | None = None, boto3_session: boto3.Session | None = None) -> str:
     """Get QuickSight dashboard ID given a name and fails if there is more than 1 ID associated with this name.
 
     Parameters
     ----------
-    name : str
+    name
         Dashboard name.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    str
-        Dashboad ID.
+        Dashboard ID.
 
     Examples
     --------
@@ -516,9 +497,7 @@ def get_dashboard_id(name: str, account_id: Optional[str] = None, boto3_session:
     )
 
 
-def get_dataset_ids(
-    name: str, account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> List[str]:
+def get_dataset_ids(name: str, account_id: str | None = None, boto3_session: boto3.Session | None = None) -> list[str]:
     """Get QuickSight dataset IDs given a name.
 
     Note
@@ -528,16 +507,15 @@ def get_dataset_ids(
 
     Parameters
     ----------
-    name : str
+    name
         Dataset name.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[str]
         Datasets IDs.
 
     Examples
@@ -550,21 +528,20 @@ def get_dataset_ids(
     )
 
 
-def get_dataset_id(name: str, account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None) -> str:
+def get_dataset_id(name: str, account_id: str | None = None, boto3_session: boto3.Session | None = None) -> str:
     """Get QuickSight Dataset ID given a name and fails if there is more than 1 ID associated with this name.
 
     Parameters
     ----------
-    name : str
+    name
         Dataset name.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    str
         Dataset ID.
 
     Examples
@@ -578,8 +555,8 @@ def get_dataset_id(name: str, account_id: Optional[str] = None, boto3_session: O
 
 
 def get_data_source_ids(
-    name: str, account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> List[str]:
+    name: str, account_id: str | None = None, boto3_session: boto3.Session | None = None
+) -> list[str]:
     """Get QuickSight data source IDs given a name.
 
     Note
@@ -589,16 +566,15 @@ def get_data_source_ids(
 
     Parameters
     ----------
-    name : str
+    name
         Data source name.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[str]
         Data source IDs.
 
     Examples
@@ -611,23 +587,20 @@ def get_data_source_ids(
     )
 
 
-def get_data_source_id(
-    name: str, account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> str:
+def get_data_source_id(name: str, account_id: str | None = None, boto3_session: boto3.Session | None = None) -> str:
     """Get QuickSight data source ID given a name and fails if there is more than 1 ID associated with this name.
 
     Parameters
     ----------
-    name : str
+    name
         Data source name.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    str
         Dataset ID.
 
     Examples
@@ -640,9 +613,7 @@ def get_data_source_id(
     )
 
 
-def get_template_ids(
-    name: str, account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> List[str]:
+def get_template_ids(name: str, account_id: str | None = None, boto3_session: boto3.Session | None = None) -> list[str]:
     """Get QuickSight template IDs given a name.
 
     Note
@@ -652,17 +623,16 @@ def get_template_ids(
 
     Parameters
     ----------
-    name : str
+    name
         Template name.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[str]
-        Tamplate IDs.
+        Template IDs.
 
     Examples
     --------
@@ -674,21 +644,20 @@ def get_template_ids(
     )
 
 
-def get_template_id(name: str, account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None) -> str:
+def get_template_id(name: str, account_id: str | None = None, boto3_session: boto3.Session | None = None) -> str:
     """Get QuickSight template ID given a name and fails if there is more than 1 ID associated with this name.
 
     Parameters
     ----------
-    name : str
+    name
         Template name.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    str
         Template ID.
 
     Examples
@@ -702,8 +671,8 @@ def get_template_id(name: str, account_id: Optional[str] = None, boto3_session: 
 
 
 def get_data_source_arns(
-    name: str, account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> List[str]:
+    name: str, account_id: str | None = None, boto3_session: boto3.Session | None = None
+) -> list[str]:
     """Get QuickSight Data source ARNs given a name.
 
     Note
@@ -713,16 +682,15 @@ def get_data_source_arns(
 
     Parameters
     ----------
-    name : str
+    name
         Data source name.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[str]
         Data source ARNs.
 
     Examples
@@ -730,16 +698,14 @@ def get_data_source_arns(
     >>> import awswrangler as wr
     >>> arns = wr.quicksight.get_data_source_arns(name="...")
     """
-    arns: List[str] = []
+    arns: list[str] = []
     for source in list_data_sources(account_id=account_id, boto3_session=boto3_session):
         if source["Name"] == name:
             arns.append(source["Arn"])
     return arns
 
 
-def get_data_source_arn(
-    name: str, account_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> str:
+def get_data_source_arn(name: str, account_id: str | None = None, boto3_session: boto3.Session | None = None) -> str:
     """Get QuickSight data source ARN given a name and fails if there is more than 1 ARN associated with this name.
 
     Note
@@ -749,16 +715,15 @@ def get_data_source_arn(
 
     Parameters
     ----------
-    name : str
+    name
         Data source name.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    str
         Data source ARN.
 
     Examples
@@ -766,7 +731,7 @@ def get_data_source_arn(
     >>> import awswrangler as wr
     >>> arn = wr.quicksight.get_data_source_arn("...")
     """
-    arns: List[str] = get_data_source_arns(name=name, account_id=account_id, boto3_session=boto3_session)
+    arns: list[str] = get_data_source_arns(name=name, account_id=account_id, boto3_session=boto3_session)
     if len(arns) == 0:
         raise exceptions.InvalidArgument(f"There is not data source with name {name}")
     if len(arns) > 1:

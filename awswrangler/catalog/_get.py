@@ -1,33 +1,39 @@
 """AWS Glue Catalog Get Module."""
-# pylint: disable=redefined-outer-name
+
+from __future__ import annotations
 
 import base64
 import itertools
 import logging
-from typing import Any, Dict, Iterator, List, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Dict, Iterator, cast
 
 import boto3
 import botocore.exceptions
-import pandas as pd
 
+import awswrangler.pandas as pd
 from awswrangler import _utils, exceptions
 from awswrangler._config import apply_configs
 from awswrangler.catalog._utils import _catalog_id, _extract_dtypes_from_table_details
+
+if TYPE_CHECKING:
+    from mypy_boto3_glue.type_defs import GetPartitionsResponseTypeDef
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
 
 def _get_table_input(
-    database: str, table: str, boto3_session: Optional[boto3.Session], catalog_id: Optional[str] = None
-) -> Optional[Dict[str, Any]]:
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
+    database: str,
+    table: str,
+    boto3_session: boto3.Session | None,
+    catalog_id: str | None = None,
+) -> dict[str, Any] | None:
+    client_glue = _utils.client("glue", session=boto3_session)
+    args: dict[str, Any] = _catalog_id(catalog_id=catalog_id, DatabaseName=database, Name=table)
     try:
-        response: Dict[str, Any] = client_glue.get_table(
-            **_catalog_id(catalog_id=catalog_id, DatabaseName=database, Name=table)
-        )
+        response = client_glue.get_table(**args)
     except client_glue.exceptions.EntityNotFoundException:
         return None
-    table_input: Dict[str, Any] = {}
+    table_input: dict[str, Any] = {}
     for k, v in response["Table"].items():
         if k in [
             "Name",
@@ -48,14 +54,14 @@ def _get_table_input(
     return table_input
 
 
-def _append_partitions(partitions_values: Dict[str, List[str]], response: Dict[str, Any]) -> Optional[str]:
+def _append_partitions(partitions_values: dict[str, list[str]], response: "GetPartitionsResponseTypeDef") -> str | None:
     _logger.debug("response: %s", response)
-    token: Optional[str] = response.get("NextToken", None)
+    token: str | None = response.get("NextToken", None)
     if (response is not None) and ("Partitions" in response):
         for partition in response["Partitions"]:
-            location: Optional[str] = partition["StorageDescriptor"].get("Location")
+            location: str | None = partition["StorageDescriptor"].get("Location")
             if location is not None:
-                values: List[str] = partition["Values"]
+                values: list[str] = partition["Values"]
                 partitions_values[location] = values
     else:
         token = None
@@ -65,28 +71,28 @@ def _append_partitions(partitions_values: Dict[str, List[str]], response: Dict[s
 def _get_partitions(
     database: str,
     table: str,
-    expression: Optional[str] = None,
-    catalog_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-) -> Dict[str, List[str]]:
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
+    expression: str | None = None,
+    catalog_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> dict[str, list[str]]:
+    client_glue = _utils.client("glue", session=boto3_session)
 
-    args: Dict[str, Any] = {
-        "DatabaseName": database,
-        "TableName": table,
-        "MaxResults": 1_000,
-        "Segment": {"SegmentNumber": 0, "TotalSegments": 1},
-    }
+    args: dict[str, Any] = _catalog_id(
+        catalog_id=catalog_id,
+        DatabaseName=database,
+        TableName=table,
+        MaxResults=1_000,
+        Segment={"SegmentNumber": 0, "TotalSegments": 1},
+        ExcludeColumnSchema=True,
+    )
     if expression is not None:
         args["Expression"] = expression
-    if catalog_id is not None:
-        args["CatalogId"] = catalog_id
 
-    partitions_values: Dict[str, List[str]] = {}
+    partitions_values: dict[str, list[str]] = {}
     _logger.debug("Starting pagination...")
 
-    response: Dict[str, Any] = client_glue.get_partitions(**args)
-    token: Optional[str] = _append_partitions(partitions_values=partitions_values, response=response)
+    response = client_glue.get_partitions(**args)
+    token: str | None = _append_partitions(partitions_values=partitions_values, response=response)
     while token is not None:
         args["NextToken"] = response["NextToken"]
         response = client_glue.get_partitions(**args)
@@ -98,22 +104,31 @@ def _get_partitions(
 
 @apply_configs
 def get_table_types(
-    database: str, table: str, boto3_session: Optional[boto3.Session] = None
-) -> Optional[Dict[str, str]]:
+    database: str,
+    table: str,
+    catalog_id: str | None = None,
+    filter_iceberg_current: bool = False,
+    boto3_session: boto3.Session | None = None,
+) -> dict[str, str] | None:
     """Get all columns and types from a table.
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    catalog_id
+        The ID of the Data Catalog from which to retrieve Databases.
+        If ``None`` is provided, the AWS account ID is used by default.
+    filter_iceberg_current
+        If True, returns only current iceberg fields (fields marked with iceberg.field.current: true).
+        Otherwise, returns the all fields. False by default (return all fields).
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    Optional[Dict[str, str]]
         If table exists, a dictionary like {'col name': 'col data type'}. Otherwise None.
 
     Examples
@@ -123,30 +138,32 @@ def get_table_types(
     {'col0': 'int', 'col1': double}
 
     """
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
+    client_glue = _utils.client(service_name="glue", session=boto3_session)
     try:
-        response: Dict[str, Any] = client_glue.get_table(DatabaseName=database, Name=table)
+        response = client_glue.get_table(**_catalog_id(catalog_id=catalog_id, DatabaseName=database, Name=table))
     except client_glue.exceptions.EntityNotFoundException:
         return None
-    return _extract_dtypes_from_table_details(response=response)
+    return _extract_dtypes_from_table_details(
+        response=response,
+        filter_iceberg_current=filter_iceberg_current,
+    )
 
 
 def get_databases(
-    catalog_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> Iterator[Dict[str, Any]]:
+    catalog_id: str | None = None, boto3_session: boto3.Session | None = None
+) -> Iterator[dict[str, Any]]:
     """Get an iterator of databases.
 
     Parameters
     ----------
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
-        If none is provided, the AWS account ID is used by default.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+        If ``None`` is provided, the AWS account ID is used by default.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    Iterator[Dict[str, Any]]
         Iterator of Databases.
 
     Examples
@@ -155,34 +172,33 @@ def get_databases(
     >>> dbs = wr.catalog.get_databases()
 
     """
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
+    client_glue = _utils.client("glue", session=boto3_session)
     paginator = client_glue.get_paginator("get_databases")
     response_iterator = paginator.paginate(**_catalog_id(catalog_id=catalog_id))
     for page in response_iterator:
         for db in page["DatabaseList"]:
-            yield db
+            yield cast(Dict[str, Any], db)
 
 
 @apply_configs
 def databases(
-    limit: int = 100, catalog_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
+    limit: int = 100, catalog_id: str | None = None, boto3_session: boto3.Session | None = None
 ) -> pd.DataFrame:
     """Get a Pandas DataFrame with all listed databases.
 
     Parameters
     ----------
-    limit : int, optional
+    limit
         Max number of tables to be returned.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
-        If none is provided, the AWS account ID is used by default.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+        If ``None`` is provided, the AWS account ID is used by default.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    pandas.DataFrame
-        Pandas DataFrame filled by formatted infos.
+        Pandas DataFrame filled by formatted table information.
 
     Examples
     --------
@@ -190,9 +206,9 @@ def databases(
     >>> df_dbs = wr.catalog.databases()
 
     """
-    database_iter: Iterator[Dict[str, Any]] = get_databases(catalog_id=catalog_id, boto3_session=boto3_session)
+    database_iter = get_databases(catalog_id=catalog_id, boto3_session=boto3_session)
     dbs = itertools.islice(database_iter, limit)
-    df_dict: Dict[str, List[str]] = {"Database": [], "Description": []}
+    df_dict: dict[str, list[str]] = {"Database": [], "Description": []}
     for db in dbs:
         df_dict["Database"].append(db["Name"])
         df_dict["Description"].append(db.get("Description", ""))
@@ -201,39 +217,38 @@ def databases(
 
 @apply_configs
 def get_tables(
-    catalog_id: Optional[str] = None,
-    database: Optional[str] = None,
-    name_contains: Optional[str] = None,
-    name_prefix: Optional[str] = None,
-    name_suffix: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-) -> Iterator[Dict[str, Any]]:
+    catalog_id: str | None = None,
+    database: str | None = None,
+    name_contains: str | None = None,
+    name_prefix: str | None = None,
+    name_suffix: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> Iterator[dict[str, Any]]:
     """Get an iterator of tables.
 
     Note
     ----
-    Please, does not filter using name_contains and name_prefix/name_suffix at the same time.
+    Please, do not filter using name_contains and name_prefix/name_suffix at the same time.
     Only name_prefix and name_suffix can be combined together.
 
     Parameters
     ----------
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
-        If none is provided, the AWS account ID is used by default.
-    database : str, optional
+        If ``None`` is provided, the AWS account ID is used by default.
+    database
         Database name.
-    name_contains : str, optional
+    name_contains
         Select by a specific string on table name
-    name_prefix : str, optional
+    name_prefix
         Select by a specific prefix on table name
-    name_suffix : str, optional
+    name_suffix
         Select by a specific suffix on table name
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    Iterator[Dict[str, Any]]
         Iterator of tables.
 
     Examples
@@ -242,14 +257,12 @@ def get_tables(
     >>> tables = wr.catalog.get_tables()
 
     """
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
+    client_glue = _utils.client(service_name="glue", session=boto3_session)
     paginator = client_glue.get_paginator("get_tables")
-    args: Dict[str, str] = {}
-    if catalog_id is not None:
-        args["CatalogId"] = catalog_id
+    args: dict[str, str] = {}
     if (name_prefix is not None) and (name_suffix is not None) and (name_contains is not None):
         raise exceptions.InvalidArgumentCombination(
-            "Please, does not filter using name_contains and "
+            "Please, do not filter using name_contains and "
             "name_prefix/name_suffix at the same time. Only "
             "name_prefix and name_suffix can be combined together."
         )
@@ -262,16 +275,16 @@ def get_tables(
     elif name_suffix is not None:
         args["Expression"] = f"*{name_suffix}"
     if database is not None:
-        dbs: List[str] = [database]
+        dbs: list[str] = [database]
     else:
-        dbs = [x["Name"] for x in get_databases(catalog_id=catalog_id)]
+        dbs = [x["Name"] for x in get_databases(catalog_id=catalog_id, boto3_session=boto3_session)]
     for db in dbs:
         args["DatabaseName"] = db
-        response_iterator = paginator.paginate(**args)
+        response_iterator = paginator.paginate(**_catalog_id(catalog_id=catalog_id, **args))
         try:
             for page in response_iterator:
                 for tbl in page["TableList"]:
-                    yield tbl
+                    yield cast(Dict[str, Any], tbl)
         except client_glue.exceptions.EntityNotFoundException:
             continue
 
@@ -279,40 +292,39 @@ def get_tables(
 @apply_configs
 def tables(
     limit: int = 100,
-    catalog_id: Optional[str] = None,
-    database: Optional[str] = None,
-    search_text: Optional[str] = None,
-    name_contains: Optional[str] = None,
-    name_prefix: Optional[str] = None,
-    name_suffix: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
+    catalog_id: str | None = None,
+    database: str | None = None,
+    search_text: str | None = None,
+    name_contains: str | None = None,
+    name_prefix: str | None = None,
+    name_suffix: str | None = None,
+    boto3_session: boto3.Session | None = None,
 ) -> pd.DataFrame:
     """Get a DataFrame with tables filtered by a search term, prefix, suffix.
 
     Parameters
     ----------
-    limit : int, optional
+    limit
         Max number of tables to be returned.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
         If none is provided, the AWS account ID is used by default.
-    database : str, optional
+    database
         Database name.
-    search_text : str, optional
+    search_text
         Select only tables with the given string in table's properties.
-    name_contains : str, optional
+    name_contains
         Select by a specific string on table name
-    name_prefix : str, optional
+    name_prefix
         Select by a specific prefix on table name
-    name_suffix : str, optional
+    name_suffix
         Select by a specific suffix on table name
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    pandas.DataFrame
-        Pandas Dataframe filled by formatted infos.
+        Pandas DataFrame filled by formatted table information.
 
     Examples
     --------
@@ -329,7 +341,7 @@ def tables(
             name_suffix=name_suffix,
             boto3_session=boto3_session,
         )
-        tbls: List[Dict[str, Any]] = list(itertools.islice(table_iter, limit))
+        tbls: list[dict[str, Any]] = list(itertools.islice(table_iter, limit))
     else:
         tbls = list(search_tables(text=search_text, catalog_id=catalog_id, boto3_session=boto3_session))
         if database is not None:
@@ -342,14 +354,23 @@ def tables(
             tbls = [x for x in tbls if x["Name"].endswith(name_suffix)]
         tbls = tbls[:limit]
 
-    df_dict: Dict[str, List[str]] = {"Database": [], "Table": [], "Description": [], "Columns": [], "Partitions": []}
+    df_dict: dict[str, list[str]] = {
+        "Database": [],
+        "Table": [],
+        "Description": [],
+        "TableType": [],
+        "Columns": [],
+        "Partitions": [],
+    }
     for tbl in tbls:
         df_dict["Database"].append(tbl["DatabaseName"])
         df_dict["Table"].append(tbl["Name"])
         df_dict["Description"].append(tbl.get("Description", ""))
-        if "Columns" in tbl["StorageDescriptor"]:
-            df_dict["Columns"].append(", ".join([x["Name"] for x in tbl["StorageDescriptor"]["Columns"]]))
-        else:
+        df_dict["TableType"].append(tbl.get("TableType", ""))
+        try:
+            columns = tbl["StorageDescriptor"]["Columns"]
+            df_dict["Columns"].append(", ".join([x["Name"] for x in columns]))
+        except KeyError:
             df_dict["Columns"].append("")
         if "PartitionKeys" in tbl:
             df_dict["Partitions"].append(", ".join([x["Name"] for x in tbl["PartitionKeys"]]))
@@ -359,23 +380,22 @@ def tables(
 
 
 def search_tables(
-    text: str, catalog_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> Iterator[Dict[str, Any]]:
+    text: str, catalog_id: str | None = None, boto3_session: boto3.Session | None = None
+) -> Iterator[dict[str, Any]]:
     """Get Pandas DataFrame of tables filtered by a search string.
 
     Parameters
     ----------
-    text : str, optional
+    text
         Select only tables with the given string in table's properties.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
-        If none is provided, the AWS account ID is used by default.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+        If ``None`` is provided, the AWS account ID is used by default.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    Iterator[Dict[str, Any]]
         Iterator of tables.
 
     Examples
@@ -384,42 +404,42 @@ def search_tables(
     >>> df_tables = wr.catalog.search_tables(text='my_property')
 
     """
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
-    args: Dict[str, Any] = {"SearchText": text}
-    if catalog_id is not None:
-        args["CatalogId"] = catalog_id
-    response: Dict[str, Any] = client_glue.search_tables(**args)
+    client_glue = _utils.client("glue", session=boto3_session)
+    args: dict[str, Any] = _catalog_id(catalog_id=catalog_id, SearchText=text)
+    response = client_glue.search_tables(**args)
     for tbl in response["TableList"]:
-        yield tbl
+        yield cast(Dict[str, Any], tbl)
     while "NextToken" in response:
         args["NextToken"] = response["NextToken"]
         response = client_glue.search_tables(**args)
         for tbl in response["TableList"]:
-            yield tbl
+            yield cast(Dict[str, Any], tbl)
 
 
 @apply_configs
 def table(
-    database: str, table: str, catalog_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
+    database: str,
+    table: str,
+    catalog_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
 ) -> pd.DataFrame:
     """Get table details as Pandas DataFrame.
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
-        If none is provided, the AWS account ID is used by default.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+        If ``None`` is provided, the AWS account ID is used by default.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    pandas.DataFrame
-        Pandas DataFrame filled by formatted infos.
+        Pandas DataFrame filled by formatted table information.
 
     Examples
     --------
@@ -427,17 +447,18 @@ def table(
     >>> df_table = wr.catalog.table(database='default', table='my_table')
 
     """
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
+    client_glue = _utils.client(service_name="glue", session=boto3_session)
     tbl = client_glue.get_table(**_catalog_id(catalog_id=catalog_id, DatabaseName=database, Name=table))["Table"]
-    df_dict: Dict[str, List[Union[str, bool]]] = {"Column Name": [], "Type": [], "Partition": [], "Comment": []}
-    for col in tbl["StorageDescriptor"]["Columns"]:
-        df_dict["Column Name"].append(col["Name"])
-        df_dict["Type"].append(col["Type"])
-        df_dict["Partition"].append(False)
-        if "Comment" in col:
-            df_dict["Comment"].append(col["Comment"])
-        else:
-            df_dict["Comment"].append("")
+    df_dict: dict[str, list[str | bool]] = {"Column Name": [], "Type": [], "Partition": [], "Comment": []}
+    if "StorageDescriptor" in tbl:
+        for col in tbl["StorageDescriptor"].get("Columns", {}):
+            df_dict["Column Name"].append(col["Name"])
+            df_dict["Type"].append(col["Type"])
+            df_dict["Partition"].append(False)
+            if "Comment" in col:
+                df_dict["Comment"].append(col["Comment"])
+            else:
+                df_dict["Comment"].append("")
     if "PartitionKeys" in tbl:
         for col in tbl["PartitionKeys"]:
             df_dict["Column Name"].append(col["Name"])
@@ -451,21 +472,28 @@ def table(
 
 
 @apply_configs
-def get_table_location(database: str, table: str, boto3_session: Optional[boto3.Session] = None) -> str:
+def get_table_location(
+    database: str,
+    table: str,
+    catalog_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> str:
     """Get table's location on Glue catalog.
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    catalog_id
+        The ID of the Data Catalog from which to retrieve Databases.
+        If none is provided, the AWS account ID is used by default.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    str
         Table's location.
 
     Examples
@@ -475,32 +503,33 @@ def get_table_location(database: str, table: str, boto3_session: Optional[boto3.
     's3://bucket/prefix/'
 
     """
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
-    res: Dict[str, Any] = client_glue.get_table(DatabaseName=database, Name=table)
+    client_glue = _utils.client("glue", session=boto3_session)
+    res = client_glue.get_table(
+        **_catalog_id(catalog_id=catalog_id, DatabaseName=database, Name=table),
+    )
     try:
-        return cast(str, res["Table"]["StorageDescriptor"]["Location"])
+        return res["Table"]["StorageDescriptor"]["Location"]
     except KeyError as ex:
         raise exceptions.InvalidTable(f"{database}.{table}") from ex
 
 
 def get_connection(
-    name: str, catalog_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> Dict[str, Any]:
+    name: str, catalog_id: str | None = None, boto3_session: boto3.Session | None = None
+) -> dict[str, Any]:
     """Get Glue connection details.
 
     Parameters
     ----------
-    name : str
+    name
         Connection name.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
-        If none is provided, the AWS account ID is used by default.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+        If ``None`` is provided, the AWS account ID is used by default.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    Dict[str, Any]
         API Response for:
         https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/glue.html#Glue.Client.get_connection
 
@@ -510,7 +539,7 @@ def get_connection(
     >>> res = wr.catalog.get_connection(name='my_connection')
 
     """
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
+    client_glue = _utils.client("glue", session=boto3_session)
 
     res = _utils.try_it(
         f=client_glue.get_connection,
@@ -533,10 +562,10 @@ def get_connection(
 def get_parquet_partitions(
     database: str,
     table: str,
-    expression: Optional[str] = None,
-    catalog_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-) -> Dict[str, List[str]]:
+    expression: str | None = None,
+    catalog_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> dict[str, list[str]]:
     """Get all partitions from a Table in the AWS Glue Catalog.
 
     Expression argument instructions:
@@ -544,21 +573,20 @@ def get_parquet_partitions(
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    expression : str, optional
+    expression
         An expression that filters the partitions to be returned.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
         If none is provided, the AWS account ID is used by default.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    Dict[str, List[str]]
         partitions_values: Dictionary with keys as S3 path locations and values as a
         list of partitions values as str (e.g. {'s3://bucket/prefix/y=2020/m=10/': ['2020', '10']}).
 
@@ -591,7 +619,11 @@ def get_parquet_partitions(
 
     """
     return _get_partitions(
-        database=database, table=table, expression=expression, catalog_id=catalog_id, boto3_session=boto3_session
+        database=database,
+        table=table,
+        expression=expression,
+        catalog_id=catalog_id,
+        boto3_session=boto3_session,
     )
 
 
@@ -599,10 +631,10 @@ def get_parquet_partitions(
 def get_csv_partitions(
     database: str,
     table: str,
-    expression: Optional[str] = None,
-    catalog_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-) -> Dict[str, List[str]]:
+    expression: str | None = None,
+    catalog_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> dict[str, list[str]]:
     """Get all partitions from a Table in the AWS Glue Catalog.
 
     Expression argument instructions:
@@ -610,21 +642,20 @@ def get_csv_partitions(
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    expression : str, optional
+    expression
         An expression that filters the partitions to be returned.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
-        If none is provided, the AWS account ID is used by default.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+        If ``None`` is provided, the AWS account ID is used by default.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    Dict[str, List[str]]
         partitions_values: Dictionary with keys as S3 path locations and values as a
         list of partitions values as str (e.g. {'s3://bucket/prefix/y=2020/m=10/': ['2020', '10']}).
 
@@ -657,7 +688,11 @@ def get_csv_partitions(
 
     """
     return _get_partitions(
-        database=database, table=table, expression=expression, catalog_id=catalog_id, boto3_session=boto3_session
+        database=database,
+        table=table,
+        expression=expression,
+        catalog_id=catalog_id,
+        boto3_session=boto3_session,
     )
 
 
@@ -665,10 +700,10 @@ def get_csv_partitions(
 def get_partitions(
     database: str,
     table: str,
-    expression: Optional[str] = None,
-    catalog_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-) -> Dict[str, List[str]]:
+    expression: str | None = None,
+    catalog_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> dict[str, list[str]]:
     """Get all partitions from a Table in the AWS Glue Catalog.
 
     Expression argument instructions:
@@ -676,21 +711,20 @@ def get_partitions(
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    expression : str, optional
+    expression
         An expression that filters the partitions to be returned.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
-        If none is provided, the AWS account ID is used by default.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+        If ``None`` is provided, the AWS account ID is used by default.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    Dict[str, List[str]]
         partitions_values: Dictionary with keys as S3 path locations and values as a
         list of partitions values as str (e.g. {'s3://bucket/prefix/y=2020/m=10/': ['2020', '10']}).
 
@@ -723,30 +757,36 @@ def get_partitions(
 
     """
     return _get_partitions(
-        database=database, table=table, expression=expression, catalog_id=catalog_id, boto3_session=boto3_session
+        database=database,
+        table=table,
+        expression=expression,
+        catalog_id=catalog_id,
+        boto3_session=boto3_session,
     )
 
 
 def get_table_parameters(
-    database: str, table: str, catalog_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> Dict[str, str]:
+    database: str,
+    table: str,
+    catalog_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> dict[str, str]:
     """Get all parameters.
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
-        If none is provided, the AWS account ID is used by default.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+        If ``None`` is provided, the AWS account ID is used by default.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    Dict[str, str]
         Dictionary of parameters.
 
     Examples
@@ -755,34 +795,34 @@ def get_table_parameters(
     >>> pars = wr.catalog.get_table_parameters(database="...", table="...")
 
     """
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
-    response: Dict[str, Any] = client_glue.get_table(
-        **_catalog_id(catalog_id=catalog_id, DatabaseName=database, Name=table)
-    )
-    parameters: Dict[str, str] = response["Table"]["Parameters"]
+    client_glue = _utils.client("glue", session=boto3_session)
+    response = client_glue.get_table(**_catalog_id(catalog_id=catalog_id, DatabaseName=database, Name=table))
+    parameters: dict[str, str] = response["Table"]["Parameters"]
     return parameters
 
 
 def get_table_description(
-    database: str, table: str, catalog_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> Optional[str]:
+    database: str,
+    table: str,
+    catalog_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> str | None:
     """Get table description.
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
         If none is provided, the AWS account ID is used by default.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    Optional[str]
         Description if exists.
 
     Examples
@@ -791,77 +831,116 @@ def get_table_description(
     >>> desc = wr.catalog.get_table_description(database="...", table="...")
 
     """
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
-    response: Dict[str, Any] = client_glue.get_table(
-        **_catalog_id(catalog_id=catalog_id, DatabaseName=database, Name=table)
-    )
-    desc: Optional[str] = response["Table"].get("Description", None)
+    client_glue = _utils.client("glue", session=boto3_session)
+    response = client_glue.get_table(**_catalog_id(catalog_id=catalog_id, DatabaseName=database, Name=table))
+    desc: str | None = response["Table"].get("Description", None)
     return desc
 
 
 @apply_configs
 def get_columns_comments(
-    database: str, table: str, catalog_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> Dict[str, str]:
+    database: str,
+    table: str,
+    catalog_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> dict[str, str | None]:
     """Get all columns comments.
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
-        If none is provided, the AWS account ID is used by default.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+        If ``None`` is provided, the AWS account ID is used by default.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    Dict[str, str]
-        Columns comments. e.g. {"col1": "foo boo bar"}.
+        Columns comments. e.g. {"col1": "foo boo bar", "col2": None}.
 
     Examples
     --------
     >>> import awswrangler as wr
-    >>> pars = wr.catalog.get_table_parameters(database="...", table="...")
+    >>> pars = wr.catalog.get_columns_comments(database="...", table="...")
 
     """
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
-    response: Dict[str, Any] = client_glue.get_table(
-        **_catalog_id(catalog_id=catalog_id, DatabaseName=database, Name=table)
-    )
-    comments: Dict[str, str] = {}
+    client_glue = _utils.client("glue", session=boto3_session)
+    response = client_glue.get_table(**_catalog_id(catalog_id=catalog_id, DatabaseName=database, Name=table))
+    comments: dict[str, str | None] = {}
     for c in response["Table"]["StorageDescriptor"]["Columns"]:
-        comments[c["Name"]] = c["Comment"]
+        comments[c["Name"]] = c.get("Comment")
     if "PartitionKeys" in response["Table"]:
         for p in response["Table"]["PartitionKeys"]:
-            comments[p["Name"]] = p["Comment"]
+            comments[p["Name"]] = p.get("Comment")
     return comments
 
 
 @apply_configs
+def get_columns_parameters(
+    database: str,
+    table: str,
+    catalog_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> dict[str, dict[str, str] | None]:
+    """Get all columns parameters.
+
+    Parameters
+    ----------
+    database
+        Database name.
+    table
+        Table name.
+    catalog_id
+        The ID of the Data Catalog from which to retrieve Databases.
+        If ``None`` is provided, the AWS account ID is used by default.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
+
+    Returns
+    -------
+        Columns parameters.
+
+    Examples
+    --------
+    >>> import awswrangler as wr
+    >>> pars = wr.catalog.get_columns_parameters(database="...", table="...")
+
+    """
+    client_glue = _utils.client("glue", session=boto3_session)
+    response = client_glue.get_table(**_catalog_id(catalog_id=catalog_id, DatabaseName=database, Name=table))
+    parameters = {}
+    for c in response["Table"]["StorageDescriptor"]["Columns"]:
+        parameters[c["Name"]] = c.get("Parameters")
+    if "PartitionKeys" in response["Table"]:
+        for p in response["Table"]["PartitionKeys"]:
+            parameters[p["Name"]] = p.get("Parameters")
+    return parameters
+
+
+@apply_configs
 def get_table_versions(
-    database: str, table: str, catalog_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
-) -> List[Dict[str, Any]]:
+    database: str, table: str, catalog_id: str | None = None, boto3_session: boto3.Session | None = None
+) -> list[dict[str, Any]]:
     """Get all versions.
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
-        If none is provided, the AWS account ID is used by default.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+        If ``None`` is provided, the AWS account ID is used by default.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    List[Dict[str, Any]
         List of table inputs:
         https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/glue.html#Glue.Client.get_table_versions
 
@@ -871,37 +950,36 @@ def get_table_versions(
     >>> tables_versions = wr.catalog.get_table_versions(database="...", table="...")
 
     """
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
+    client_glue = _utils.client("glue", session=boto3_session)
     paginator = client_glue.get_paginator("get_table_versions")
-    versions: List[Dict[str, Any]] = []
+    versions: list[dict[str, Any]] = []
     response_iterator = paginator.paginate(**_catalog_id(DatabaseName=database, TableName=table, catalog_id=catalog_id))
     for page in response_iterator:
         for tbl in page["TableVersions"]:
-            versions.append(tbl)
+            versions.append(cast(Dict[str, Any], tbl))
     return versions
 
 
 @apply_configs
 def get_table_number_of_versions(
-    database: str, table: str, catalog_id: Optional[str] = None, boto3_session: Optional[boto3.Session] = None
+    database: str, table: str, catalog_id: str | None = None, boto3_session: boto3.Session | None = None
 ) -> int:
-    """Get tatal number of versions.
+    """Get total number of versions.
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
-        If none is provided, the AWS account ID is used by default.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+        If ``None`` is provided, the AWS account ID is used by default.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** receive ``None``.
 
     Returns
     -------
-    int
         Total number of versions.
 
     Examples
@@ -910,7 +988,7 @@ def get_table_number_of_versions(
     >>> num = wr.catalog.get_table_number_of_versions(database="...", table="...")
 
     """
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
+    client_glue = _utils.client(service_name="glue", session=boto3_session)
     paginator = client_glue.get_paginator("get_table_versions")
     count: int = 0
     response_iterator = paginator.paginate(**_catalog_id(DatabaseName=database, TableName=table, catalog_id=catalog_id))

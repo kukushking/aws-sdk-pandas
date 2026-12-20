@@ -1,12 +1,14 @@
 """Amazon S3 Excel Write Module (PRIVATE)."""
 
+from __future__ import annotations
+
 import logging
-from typing import Any, Dict, Optional
+from typing import Any
 
 import boto3
 import pandas as pd
 
-from awswrangler import _utils, exceptions
+from awswrangler import exceptions
 from awswrangler.s3._fs import open_s3_object
 
 _logger: logging.Logger = logging.getLogger(__name__)
@@ -15,9 +17,9 @@ _logger: logging.Logger = logging.getLogger(__name__)
 def to_excel(
     df: pd.DataFrame,
     path: str,
-    boto3_session: Optional[boto3.Session] = None,
-    s3_additional_kwargs: Optional[Dict[str, Any]] = None,
-    use_threads: bool = True,
+    boto3_session: boto3.Session | None = None,
+    s3_additional_kwargs: dict[str, Any] | None = None,
+    use_threads: bool | int = True,
     **pandas_kwargs: Any,
 ) -> str:
     """Write EXCEL file on Amazon S3.
@@ -29,34 +31,37 @@ def to_excel(
 
     Note
     ----
+    Depending on the file extension ('xlsx', 'xls', 'odf'...), an additional library
+    might have to be installed first.
+
+    Note
+    ----
     In case of `use_threads=True` the number of threads
     that will be spawned will be gotten from os.cpu_count().
 
     Parameters
     ----------
-    df: pandas.DataFrame
+    df
         Pandas DataFrame https://pandas.pydata.org/pandas-docs/stable/reference/api/pandas.DataFrame.html
-    path : str
+    path
         Amazon S3 path (e.g. s3://bucket/filename.xlsx).
-    boto3_session : boto3.Session(), optional
+    boto3_session
         Boto3 Session. The default boto3 Session will be used if boto3_session receive None.
-    s3_additional_kwargs : Optional[Dict[str, Any]]
-        Forward to botocore requests. Valid parameters: "ACL", "Metadata", "ServerSideEncryption", "StorageClass",
-        "SSECustomerAlgorithm", "SSECustomerKey", "SSEKMSKeyId", "SSEKMSEncryptionContext", "Tagging",
-        "RequestPayer", "ExpectedBucketOwner".
+    pyarrow_additional_kwargs
+        Forwarded to botocore requests.
         e.g. s3_additional_kwargs={'ServerSideEncryption': 'aws:kms', 'SSEKMSKeyId': 'YOUR_KMS_KEY_ARN'}
-    use_threads : bool
+    use_threads
         True to enable concurrent requests, False to disable multiple threads.
         If enabled os.cpu_count() will be used as the max number of threads.
-    pandas_kwargs:
+        If integer is provided, specified number is used.
+    pandas_kwargs
         KEYWORD arguments forwarded to pandas.DataFrame.to_excel(). You can NOT pass `pandas_kwargs` explicit, just add
-        valid Pandas arguments in the function call and Wrangler will accept it.
+        valid Pandas arguments in the function call and awswrangler will accept it.
         e.g. wr.s3.to_excel(df, path, na_rep="", index=False)
         https://pandas.pydata.org/pandas-docs/stable/reference/api/pandas.DataFrame.to_excel.html
 
     Returns
     -------
-    str
         Written S3 path.
 
     Examples
@@ -71,19 +76,17 @@ def to_excel(
     if "pandas_kwargs" in pandas_kwargs:
         raise exceptions.InvalidArgument(
             "You can NOT pass `pandas_kwargs` explicit, just add valid "
-            "Pandas arguments in the function call and Wrangler will accept it."
+            "Pandas arguments in the function call and awswrangler will accept it."
             "e.g. wr.s3.to_excel(df, path, na_rep="
             ", index=False)"
         )
-    session: boto3.Session = _utils.ensure_session(session=boto3_session)
     with open_s3_object(
         path=path,
         mode="wb",
         use_threads=use_threads,
         s3_additional_kwargs=s3_additional_kwargs,
-        boto3_session=session,
+        boto3_session=boto3_session,
     ) as f:
-        pandas_kwargs["engine"] = "openpyxl"
         _logger.debug("pandas_kwargs: %s", pandas_kwargs)
         df.to_excel(f, **pandas_kwargs)
     return path

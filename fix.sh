@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
 set -ex
 
-isort .
-black .
+ruff format .
+ruff check --fix .

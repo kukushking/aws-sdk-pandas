@@ -1,11 +1,11 @@
 """Metadata Module.
 
-Source repository: https://github.com/awslabs/aws-data-wrangler
-Documentation: https://aws-data-wrangler.readthedocs.io/
+Source repository: https://github.com/aws/aws-sdk-pandas
+Documentation: https://aws-sdk-pandas.readthedocs.io/
 
 """
 
 __title__: str = "awswrangler"
 __description__: str = "Pandas on AWS."
-__version__: str = "2.8.0"
+__version__: str = "3.19.0"
 __license__: str = "Apache License 2.0"

@@ -23,8 +23,8 @@ import awswrangler
 
 # -- Project information -----------------------------------------------------
 
-project = "AWS Data Wrangler"
-author = "Igor Tavares"
+project = "AWS SDK for pandas"
+author = "Amazon Web Services"
 
 master_doc = "index"
 
@@ -38,15 +38,20 @@ version = awswrangler.__version__
 # extensions coming with Sphinx (named "sphinx.ext.*") or your custom
 # ones.
 extensions = [
+    "sphinx_copybutton",
     "sphinx.ext.autosectionlabel",
     "sphinx.ext.autosummary",
     "sphinx.ext.napoleon",
+    "sphinx_autodoc_typehints",
     "nbsphinx",
     "nbsphinx_link",
+    "myst_parser",
     "copy_tutorials",
+    "copy_adr",
+    "IPython.sphinxext.ipython_console_highlighting",
 ]
 
-language = None
+language = "en"
 
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ["_templates"]
@@ -57,6 +62,8 @@ templates_path = ["_templates"]
 exclude_patterns = []
 
 autosummary_generate = True
+
+autosectionlabel_prefix_document = True
 
 # -- Options for HTML output -------------------------------------------------
 
@@ -79,7 +86,7 @@ html_logo = "_static/logo_transparent.png"
 # theme further.
 html_theme_options = {
     # Navigation bar title. (Default: ``project`` value)
-    "navbar_title": "AWS Data Wrangler",
+    "navbar_title": "AWS SDK for pandas",
     # Tab name for entire site. (Default: "Site")
     "navbar_site_name": "Site",
     # A list of tuples containing pages or urls to link to.
@@ -90,13 +97,14 @@ html_theme_options = {
     # Note the "1" or "True" value above as the third argument to indicate
     # an arbitrary url.
     "navbar_links": [
-        ("What is Data Wrangler?", "what"),
+        ("About", "about"),
         ("Install", "install"),
+        ("At Scale", "scale"),
         ("Tutorials", "tutorials"),
         ("API Reference", "api"),
-        ("License", "https://github.com/awslabs/aws-data-wrangler/blob/main/LICENSE.txt", True),
-        ("Contributing", "https://github.com/awslabs/aws-data-wrangler/blob/main/CONTRIBUTING.md", True),
-        ("GitHub", "https://github.com/awslabs/aws-data-wrangler", True),
+        ("License", "https://github.com/aws/aws-sdk-pandas/blob/main/LICENSE.txt", True),
+        ("Contribute", "https://github.com/aws/aws-sdk-pandas/blob/main/CONTRIBUTING.md", True),
+        ("GitHub", "https://github.com/aws/aws-sdk-pandas", True),
     ],
     # Render the next and previous page links in navbar. (Default: true)
     "navbar_sidebarrel": False,
@@ -149,6 +157,19 @@ html_static_path = ["_static"]
 
 nbsphinx_allow_errors = True
 nbsphinx_execute = "never"
+
+typehints_use_signature = True
+typehints_use_signature_return = True
+always_use_bars_union = True
+
+autodoc_mock_imports = [
+    "opensearchpy",
+    "oracledb",
+    "pg8000",
+    "pymysql",
+    "pyodbc",
+    "redshift_connector",
+]
 
 
 def setup(app):

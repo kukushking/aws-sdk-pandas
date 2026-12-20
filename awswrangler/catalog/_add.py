@@ -1,15 +1,19 @@
 """AWS Glue Catalog Delete Module."""
 
+from __future__ import annotations
+
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import boto3
 
-from awswrangler import _utils, exceptions
+from awswrangler import _utils, exceptions, typing
 from awswrangler._config import apply_configs
 from awswrangler.catalog._definitions import (
     _check_column_type,
     _csv_partition_definition,
+    _json_partition_definition,
+    _orc_partition_definition,
     _parquet_partition_definition,
     _update_table_definition,
 )
@@ -21,14 +25,14 @@ _logger: logging.Logger = logging.getLogger(__name__)
 def _add_partitions(
     database: str,
     table: str,
-    boto3_session: Optional[boto3.Session],
-    inputs: List[Dict[str, Any]],
-    catalog_id: Optional[str] = None,
+    boto3_session: boto3.Session | None,
+    inputs: list[dict[str, Any]],
+    catalog_id: str | None = None,
 ) -> None:
-    chunks: List[List[Dict[str, Any]]] = _utils.chunkify(lst=inputs, max_length=100)
-    client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
-    for chunk in chunks:  # pylint: disable=too-many-nested-blocks
-        res: Dict[str, Any] = client_glue.batch_create_partition(
+    chunks: list[list[dict[str, Any]]] = _utils.chunkify(lst=inputs, max_length=100)
+    client_glue = _utils.client(service_name="glue", session=boto3_session)
+    for chunk in chunks:
+        res = client_glue.batch_create_partition(
             **_catalog_id(catalog_id=catalog_id, DatabaseName=database, TableName=table, PartitionInputList=chunk)
         )
         if ("Errors" in res) and res["Errors"]:
@@ -43,56 +47,54 @@ def _add_partitions(
 def add_csv_partitions(
     database: str,
     table: str,
-    partitions_values: Dict[str, List[str]],
-    bucketing_info: Optional[Tuple[List[str], int]] = None,
-    catalog_id: Optional[str] = None,
-    compression: Optional[str] = None,
+    partitions_values: dict[str, list[str]],
+    bucketing_info: typing.BucketingInfoTuple | None = None,
+    catalog_id: str | None = None,
+    compression: str | None = None,
     sep: str = ",",
-    serde_library: Optional[str] = None,
-    serde_parameters: Optional[Dict[str, str]] = None,
-    boto3_session: Optional[boto3.Session] = None,
-    columns_types: Optional[Dict[str, str]] = None,
+    serde_library: str | None = None,
+    serde_parameters: dict[str, str] | None = None,
+    boto3_session: boto3.Session | None = None,
+    columns_types: dict[str, str] | None = None,
+    partitions_parameters: dict[str, str] | None = None,
 ) -> None:
     r"""Add partitions (metadata) to a CSV Table in the AWS Glue Catalog.
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    partitions_values: Dict[str, List[str]]
+    partitions_values
         Dictionary with keys as S3 path locations and values as a list of partitions values as str
         (e.g. {'s3://bucket/prefix/y=2020/m=10/': ['2020', '10']}).
-    bucketing_info: Tuple[List[str], int], optional
+    bucketing_info
         Tuple consisting of the column names used for bucketing as the first element and the number of buckets as the
         second element.
         Only `str`, `int` and `bool` are supported as column data types for bucketing.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
         If none is provided, the AWS account ID is used by default.
-    compression: str, optional
+    compression
         Compression style (``None``, ``gzip``, etc).
-    sep : str
+    sep
         String of length 1. Field delimiter for the output file.
-    serde_library : Optional[str]
+    serde_library
         Specifies the SerDe Serialization library which will be used. You need to provide the Class library name
         as a string.
         If no library is provided the default is `org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe`.
-    serde_parameters : Optional[str]
+    serde_parameters
         Dictionary of initialization parameters for the SerDe.
         The default is `{"field.delim": sep, "escape.delim": "\\"}`.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
-    columns_types: Optional[Dict[str, str]]
+    boto3_session
+        The default boto3 session will be used if boto3_session receive None.
+    columns_types
         Only required for Hive compability.
         Dictionary with keys as column names and values as data types (e.g. {'col0': 'bigint', 'col1': 'double'}).
         P.S. Only materialized columns please, not partition columns.
-
-    Returns
-    -------
-    None
-        None.
+    partitions_parameters
+        Dictionary with key-value pairs defining partition parameters.
 
     Examples
     --------
@@ -108,7 +110,8 @@ def add_csv_partitions(
     ... )
 
     """
-    inputs: List[Dict[str, Any]] = [
+    table = sanitize_table_name(table=table)
+    inputs: list[dict[str, Any]] = [
         _csv_partition_definition(
             location=k,
             values=v,
@@ -118,6 +121,88 @@ def add_csv_partitions(
             columns_types=columns_types,
             serde_library=serde_library,
             serde_parameters=serde_parameters,
+            partitions_parameters=partitions_parameters,
+        )
+        for k, v in partitions_values.items()
+    ]
+    _add_partitions(database=database, table=table, boto3_session=boto3_session, inputs=inputs, catalog_id=catalog_id)
+
+
+@apply_configs
+def add_json_partitions(
+    database: str,
+    table: str,
+    partitions_values: dict[str, list[str]],
+    bucketing_info: typing.BucketingInfoTuple | None = None,
+    catalog_id: str | None = None,
+    compression: str | None = None,
+    serde_library: str | None = None,
+    serde_parameters: dict[str, str] | None = None,
+    boto3_session: boto3.Session | None = None,
+    columns_types: dict[str, str] | None = None,
+    partitions_parameters: dict[str, str] | None = None,
+) -> None:
+    r"""Add partitions (metadata) to a JSON Table in the AWS Glue Catalog.
+
+    Parameters
+    ----------
+    database
+        Database name.
+    table
+        Table name.
+    partitions_values
+        Dictionary with keys as S3 path locations and values as a list of partitions values as str
+        (e.g. {'s3://bucket/prefix/y=2020/m=10/': ['2020', '10']}).
+    bucketing_info
+        Tuple consisting of the column names used for bucketing as the first element and the number of buckets as the
+        second element.
+        Only `str`, `int` and `bool` are supported as column data types for bucketing.
+    catalog_id
+        The ID of the Data Catalog from which to retrieve Databases.
+        If none is provided, the AWS account ID is used by default.
+    compression
+        Compression style (``None``, ``gzip``, etc).
+    serde_library
+        Specifies the SerDe Serialization library which will be used. You need to provide the Class library name
+        as a string.
+        If no library is provided the default is `org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe`.
+    serde_parameters
+        Dictionary of initialization parameters for the SerDe.
+        The default is `{"field.delim": sep, "escape.delim": "\\"}`.
+    boto3_session
+        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    columns_types
+        Only required for Hive compability.
+        Dictionary with keys as column names and values as data types (e.g. {'col0': 'bigint', 'col1': 'double'}).
+        P.S. Only materialized columns please, not partition columns.
+    partitions_parameters
+        Dictionary with key-value pairs defining partition parameters.
+
+    Examples
+    --------
+    >>> import awswrangler as wr
+    >>> wr.catalog.add_json_partitions(
+    ...     database='default',
+    ...     table='my_table',
+    ...     partitions_values={
+    ...         's3://bucket/prefix/y=2020/m=10/': ['2020', '10'],
+    ...         's3://bucket/prefix/y=2020/m=11/': ['2020', '11'],
+    ...         's3://bucket/prefix/y=2020/m=12/': ['2020', '12']
+    ...     }
+    ... )
+
+    """
+    table = sanitize_table_name(table=table)
+    inputs: list[dict[str, Any]] = [
+        _json_partition_definition(
+            location=k,
+            values=v,
+            bucketing_info=bucketing_info,
+            compression=compression,
+            columns_types=columns_types,
+            serde_library=serde_library,
+            serde_parameters=serde_parameters,
+            partitions_parameters=partitions_parameters,
         )
         for k, v in partitions_values.items()
     ]
@@ -128,44 +213,42 @@ def add_csv_partitions(
 def add_parquet_partitions(
     database: str,
     table: str,
-    partitions_values: Dict[str, List[str]],
-    bucketing_info: Optional[Tuple[List[str], int]] = None,
-    catalog_id: Optional[str] = None,
-    compression: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-    columns_types: Optional[Dict[str, str]] = None,
+    partitions_values: dict[str, list[str]],
+    bucketing_info: typing.BucketingInfoTuple | None = None,
+    catalog_id: str | None = None,
+    compression: str | None = None,
+    boto3_session: boto3.Session | None = None,
+    columns_types: dict[str, str] | None = None,
+    partitions_parameters: dict[str, str] | None = None,
 ) -> None:
     """Add partitions (metadata) to a Parquet Table in the AWS Glue Catalog.
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    partitions_values: Dict[str, List[str]]
+    partitions_values
         Dictionary with keys as S3 path locations and values as a list of partitions values as str
         (e.g. {'s3://bucket/prefix/y=2020/m=10/': ['2020', '10']}).
-    bucketing_info: Tuple[List[str], int], optional
+    bucketing_info
         Tuple consisting of the column names used for bucketing as the first element and the number of buckets as the
         second element.
         Only `str`, `int` and `bool` are supported as column data types for bucketing.
-    catalog_id : str, optional
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
         If none is provided, the AWS account ID is used by default.
-    compression: str, optional
+    compression
         Compression style (``None``, ``snappy``, ``gzip``, etc).
-    boto3_session : boto3.Session(), optional
+    boto3_session
         Boto3 Session. The default boto3 session will be used if boto3_session receive None.
-    columns_types: Optional[Dict[str, str]]
+    columns_types
         Only required for Hive compability.
         Dictionary with keys as column names and values as data types (e.g. {'col0': 'bigint', 'col1': 'double'}).
         P.S. Only materialized columns please, not partition columns.
-
-    Returns
-    -------
-    None
-        None.
+    partitions_parameters
+        Dictionary with key-value pairs defining partition parameters.
 
     Examples
     --------
@@ -183,13 +266,87 @@ def add_parquet_partitions(
     """
     table = sanitize_table_name(table=table)
     if partitions_values:
-        inputs: List[Dict[str, Any]] = [
+        inputs: list[dict[str, Any]] = [
             _parquet_partition_definition(
                 location=k,
                 values=v,
                 bucketing_info=bucketing_info,
                 compression=compression,
                 columns_types=columns_types,
+                partitions_parameters=partitions_parameters,
+            )
+            for k, v in partitions_values.items()
+        ]
+        _add_partitions(
+            database=database, table=table, boto3_session=boto3_session, inputs=inputs, catalog_id=catalog_id
+        )
+
+
+@apply_configs
+def add_orc_partitions(
+    database: str,
+    table: str,
+    partitions_values: dict[str, list[str]],
+    bucketing_info: typing.BucketingInfoTuple | None = None,
+    catalog_id: str | None = None,
+    compression: str | None = None,
+    boto3_session: boto3.Session | None = None,
+    columns_types: dict[str, str] | None = None,
+    partitions_parameters: dict[str, str] | None = None,
+) -> None:
+    """Add partitions (metadata) to a ORC Table in the AWS Glue Catalog.
+
+    Parameters
+    ----------
+    database
+        Database name.
+    table
+        Table name.
+    partitions_values
+        Dictionary with keys as S3 path locations and values as a list of partitions values as str
+        (e.g. {'s3://bucket/prefix/y=2020/m=10/': ['2020', '10']}).
+    bucketing_info
+        Tuple consisting of the column names used for bucketing as the first element and the number of buckets as the
+        second element.
+        Only `str`, `int` and `bool` are supported as column data types for bucketing.
+    catalog_id
+        The ID of the Data Catalog from which to retrieve Databases.
+        If none is provided, the AWS account ID is used by default.
+    compression
+        Compression style (``None``, ``snappy``, ``zlib``, etc).
+    boto3_session
+        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    columns_types
+        Only required for Hive compability.
+        Dictionary with keys as column names and values as data types (e.g. {'col0': 'bigint', 'col1': 'double'}).
+        P.S. Only materialized columns please, not partition columns.
+    partitions_parameters
+        Dictionary with key-value pairs defining partition parameters.
+
+    Examples
+    --------
+    >>> import awswrangler as wr
+    >>> wr.catalog.add_orc_partitions(
+    ...     database='default',
+    ...     table='my_table',
+    ...     partitions_values={
+    ...         's3://bucket/prefix/y=2020/m=10/': ['2020', '10'],
+    ...         's3://bucket/prefix/y=2020/m=11/': ['2020', '11'],
+    ...         's3://bucket/prefix/y=2020/m=12/': ['2020', '12']
+    ...     }
+    ... )
+
+    """
+    table = sanitize_table_name(table=table)
+    if partitions_values:
+        inputs: list[dict[str, Any]] = [
+            _orc_partition_definition(
+                location=k,
+                values=v,
+                bucketing_info=bucketing_info,
+                compression=compression,
+                columns_types=columns_types,
+                partitions_parameters=partitions_parameters,
             )
             for k, v in partitions_values.items()
         ]
@@ -204,34 +361,29 @@ def add_column(
     table: str,
     column_name: str,
     column_type: str = "string",
-    column_comment: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-    catalog_id: Optional[str] = None,
+    column_comment: str | None = None,
+    boto3_session: boto3.Session | None = None,
+    catalog_id: str | None = None,
 ) -> None:
     """Add a column in a AWS Glue Catalog table.
 
     Parameters
     ----------
-    database : str
+    database
         Database name.
-    table : str
+    table
         Table name.
-    column_name : str
+    column_name
         Column name
-    column_type : str
+    column_type
         Column type.
-    column_comment : str
+    column_comment
         Column Comment
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
-    catalog_id : str, optional
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
+    catalog_id
         The ID of the Data Catalog from which to retrieve Databases.
         If none is provided, the AWS account ID is used by default.
-
-    Returns
-    -------
-    None
-        None
 
     Examples
     --------
@@ -244,13 +396,14 @@ def add_column(
     ... )
     """
     if _check_column_type(column_type):
-        client_glue: boto3.client = _utils.client(service_name="glue", session=boto3_session)
-        table_res: Dict[str, Any] = client_glue.get_table(DatabaseName=database, Name=table)
-        table_input: Dict[str, Any] = _update_table_definition(table_res)
-        table_input["StorageDescriptor"]["Columns"].append(
-            {"Name": column_name, "Type": column_type, "Comment": column_comment}
-        )
-        res: Dict[str, Any] = client_glue.update_table(
+        client_glue = _utils.client(service_name="glue", session=boto3_session)
+        table_res = client_glue.get_table(**_catalog_id(catalog_id=catalog_id, DatabaseName=database, Name=table))
+        table_input: dict[str, Any] = _update_table_definition(table_res)
+        col_dict: dict[str, Any] = {"Name": column_name, "Type": column_type}
+        if column_comment is not None:
+            col_dict["Comment"] = column_comment
+        table_input["StorageDescriptor"]["Columns"].append(col_dict)
+        res: dict[str, Any] = client_glue.update_table(
             **_catalog_id(catalog_id=catalog_id, DatabaseName=database, TableInput=table_input)
         )
         if ("Errors" in res) and res["Errors"]:

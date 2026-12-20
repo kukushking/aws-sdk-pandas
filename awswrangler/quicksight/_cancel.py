@@ -1,7 +1,9 @@
 """Amazon QuickSight Cancel Module."""
 
+from __future__ import annotations
+
 import logging
-from typing import Optional
+from typing import cast
 
 import boto3
 
@@ -13,10 +15,10 @@ _logger: logging.Logger = logging.getLogger(__name__)
 
 def cancel_ingestion(
     ingestion_id: str,
-    dataset_name: Optional[str] = None,
-    dataset_id: Optional[str] = None,
-    account_id: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
+    dataset_name: str | None = None,
+    dataset_id: str | None = None,
+    account_id: str | None = None,
+    boto3_session: boto3.Session | None = None,
 ) -> None:
     """Cancel an ongoing ingestion of data into SPICE.
 
@@ -26,21 +28,16 @@ def cancel_ingestion(
 
     Parameters
     ----------
-    ingestion_id : str
+    ingestion_id
         Ingestion ID.
-    dataset_name : str, optional
+    dataset_name
         Dataset name.
-    dataset_id : str, optional
+    dataset_id
         Dataset ID.
-    account_id : str, optional
+    account_id
         If None, the account ID will be inferred from your boto3 session.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
-
-    Returns
-    -------
-    None
-        None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Examples
     --------
@@ -49,10 +46,10 @@ def cancel_ingestion(
     """
     if (dataset_name is None) and (dataset_id is None):
         raise exceptions.InvalidArgument("You must pass a not None name or dataset_id argument.")
-    session: boto3.Session = _utils.ensure_session(session=boto3_session)
     if account_id is None:
-        account_id = sts.get_account_id(boto3_session=session)
+        account_id = sts.get_account_id(boto3_session=boto3_session)
     if (dataset_id is None) and (dataset_name is not None):
-        dataset_id = get_dataset_id(name=dataset_name, account_id=account_id, boto3_session=session)
-    client: boto3.client = _utils.client(service_name="quicksight", session=session)
+        dataset_id = get_dataset_id(name=dataset_name, account_id=account_id, boto3_session=boto3_session)
+    client = _utils.client(service_name="quicksight", session=boto3_session)
+    dataset_id = cast(str, dataset_id)
     client.cancel_ingestion(IngestionId=ingestion_id, AwsAccountId=account_id, DataSetId=dataset_id)

@@ -10,7 +10,7 @@ information to effectively respond to your bug report or contribution.
 
 We welcome you to use the GitHub issue tracker to report bugs or suggest features.
 
-When filing an issue, please check [existing open](https://github.com/awslabs/aws-data-wrangler/issues), or [recently closed](https://github.com/awslabs/aws-data-wrangler/issues?utf8=%E2%9C%93&q=is%3Aissue%20is%3Aclosed%20), issues to make sure somebody else hasn't already
+When filing an issue, please check [existing open](https://github.com/aws/aws-sdk-pandas/issues), or [recently closed](https://github.com/aws/aws-sdk-pandas/issues?utf8=%E2%9C%93&q=is%3Aissue%20is%3Aclosed%20), issues to make sure somebody else hasn't already
 reported the issue. Please try to include as much information as you can. Details like these are incredibly useful:
 
 * A reproducible test case or series of steps
@@ -19,7 +19,7 @@ reported the issue. Please try to include as much information as you can. Detail
 * Anything unusual about your environment or deployment
 
 Here is a list of tags to label issues and help us triage them:
-* question: A question on the library. Consider starting a [discussion](https://github.com/awslabs/aws-data-wrangler/discussions) instead
+* question: A question on the library. Consider starting a [discussion](https://github.com/aws/aws-sdk-pandas/discussions) instead
 * bug: An error encountered when using the library
 * feature: A completely new idea not currently covered by the library
 * enhancement: A suggestion to enhance an existing feature
@@ -48,7 +48,7 @@ GitHub provides additional document on [forking a repository](https://help.githu
 
 ## Finding contributions to work on
 
-Looking at the existing issues is a great way to find something to contribute on. As our projects, by default, use the default GitHub issue labels (enhancement/bug/duplicate/help wanted/invalid/question/wontfix), looking at any ['help wanted'](https://github.com/awslabs/aws-data-wrangler/labels/help%20wanted) issues is a great place to start.
+Looking at the existing issues is a great way to find something to contribute on. As our projects, by default, use the default GitHub issue labels (enhancement/bug/duplicate/help wanted/invalid/question/wontfix), looking at any ['help wanted'](https://github.com/aws/aws-sdk-pandas/labels/help%20wanted) issues is a great place to start.
 
 ## Code of Conduct
 
@@ -62,197 +62,169 @@ If you discover a potential security issue in this project we ask that you notif
 
 ## Licensing
 
-See the [LICENSE](https://github.com/awslabs/aws-data-wrangler/blob/main/LICENSE) file for our project's licensing. We will ask you to confirm the licensing of your contribution.
+See the [LICENSE](https://github.com/aws/aws-sdk-pandas/blob/main/LICENSE.txt) file for our project's licensing. We will ask you to confirm the licensing of your contribution.
 
 We may ask you to sign a [Contributor License Agreement (CLA)](http://en.wikipedia.org/wiki/Contributor_License_Agreement) for larger changes.
 
 ## Environments
 
-We have hundreds of test functions that runs against several AWS Services. You don't need to test everything to open a Pull Request.
-You can choose from three different environments to test your fixes/changes, based on what makes sense for your case.
+There are hundreds of tests that run against several AWS Services. You don't need to test everything to open a Pull Request.
+You can choose from three environments to test your fixes/changes, based on what makes sense for your use case.
+
+Start at [Step by step](#step-by-step), and then choose from one of these environments:
 
 * [Mocked test environment](#mocked-test-environment)
   * Based on [moto](https://github.com/spulec/moto).
   * Does not require real AWS resources
   * Fastest approach
-  * Basically Limited only for Amazon S3 tests
+  * Limited to a few services (S3 tests)
 
-* [Data Lake test environment](#data-lake-test-environment)
-  * Requires some AWS services.
+* [Basic test environment](#basic-test-environment)
+  * Requires some AWS services
   * Amazon S3, Amazon Athena, AWS Glue Catalog, AWS KMS
-  * Enable real tests on typical Data Lake cases
+  * A cost is incurred
 
 * [Full test environment](#full-test-environment)
-  * Requires a bunch of real AWS services.
+  * Requires access to numerous AWS services
   * Amazon S3, Amazon Athena, AWS Glue Catalog, AWS KMS, Amazon Redshift, Aurora PostgreSQL, Aurora MySQL, Amazon Quicksight, etc
-  * Enable real tests on all use cases.
+  * Full test coverage
+  * A cost is incurred
 
-## Step-by-step
+## Step by step
+
+These instructions are for Linux and Mac machines, some steps might not work for Windows.
+
+Fork the AWS SDK for pandas repository and clone it into your development environment.
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/). From the repository root, install the project and its development dependencies using the committed lockfile:
+
+```sh
+uv sync --frozen --dev
+```
+
+If you are testing an optional dependency (e.g. `sparql`), you can add it with:
+
+``uv sync --frozen --dev --extra sparql``
+
+To install all extra dependencies (only recommended for advanced usage):
+
+``uv sync --frozen --dev --all-extras``
+
+Use `uv run` to run commands in the project environment. The validation script checks formatting, lint, types, documentation, and the lockfile:
+
+``uv run --frozen bash ./validate.sh``
 
 ### Mocked test environment
 
-* Pick up a Linux or MacOS.
-* Install Python 3.7, 3.8 or 3.9
-* Fork the AWS Data Wrangler repository and clone that into your development environment
-* Go to the project's directory create a Python's virtual environment for the project
+Some unit tests can be mocked locally, i.e. no AWS account is required:
 
-`python3 -m venv .venv && source .venv/bin/activate`
+To run a specific test:
 
-or
+``uv run --frozen pytest tests/unit/test_moto.py::test_get_bucket_region_succeed``
 
-`python -m venv .venv && source .venv/bin/activate`
+To run all mocked tests (Using 8 parallel processes):
 
-* Install dependencies:
+``uv run --frozen pytest -n 8 tests/unit/test_moto.py``
 
-``pip install -r requirements-dev.txt``
+### Basic test environment
 
-* Run the validation script:
+**DISCLAIMER**: You will incur a cost for some of the services used in your AWS account. A basic understanding of AWS security principles is highly recommended.
 
-``./validate.sh``
-
-* To run a specific test function:
-
-``pytest tests/test_moto.py::test_get_bucket_region_succeed``
-
-* To run all mocked test functions (Using 8 parallel processes):
-
-``pytest -n 8 tests/test_moto.py``
-
-### Data Lake test environment
-
-**DISCLAIMER**: Make sure you know what you are doing. These steps will charge some services on your AWS account and require a minimum security skill to keep your environment safe.
-
-* Pick up a Linux or MacOS.
-* Install Python 3.7, 3.8 or 3.9
-* Fork the AWS Data Wrangler repository and clone that into your development environment
-* Go to the project's directory create a Python's virtual environment for the project
-
-`python3 -m venv .venv && source .venv/bin/activate`
-
-or
-
-`python -m venv .venv && source .venv/bin/activate`
-
-* Install dependencies:
-
-``pip install -r requirements-dev.txt``
-
-* Go to the ``test_infra`` directory
-
-``cd test_infra``
-
-* Install CDK dependencies:
-
-``pip install -r requirements.txt``
-
-* [OPTIONAL] Set AWS_DEFAULT_REGION to define the region the Data Lake Test environment will deploy into. You may want to choose a region which you don't currently use:
+*OPTIONAL*: Set the `AWS_DEFAULT_REGION` environment variable to define the AWS region where the infrastructure is deployed:
 
 ``export AWS_DEFAULT_REGION=ap-northeast-1``
 
-* Go to the ``scripts`` directory
+Infrastructure is deployed with the AWS CDK. Follow this [guide](https://docs.aws.amazon.com/cdk/v2/guide/getting_started.html) to install it if it's missing.
 
-``cd scripts``
+Navigate to the ``test_infra`` directory and install CDK dependencies
 
-* Deploy the Cloudformation template `base.yaml`
+```
+cd test_infra
+uv sync --frozen --no-install-project
+```
 
-``./deploy-base.sh``
+Then deploy the `base` CDK stack (i.e. minimum required infrastructure)
 
-* Return to the project root directory
+``(cd scripts && uv run --frozen bash ./deploy-stack.sh base)``
 
-``cd ../../``
+Return to the project root directory
 
-* Run the validation script:
+``cd ../``
 
-``./validate.sh``
+To run a specific test:
 
-* To run a specific test function:
+``uv run --frozen pytest tests/unit/test_athena_parquet.py::test_parquet_catalog``
 
-``pytest tests/test_athena_parquet.py::test_parquet_catalog``
+To run all athena tests (Using 8 parallel processes):
 
-* To run all data lake test functions (Using 8 parallel processes):
+``uv run --frozen pytest -n 8 tests/unit/test_athena*``
 
-``pytest -n 8 tests/test_athena*``
+*OPTIONAL*: To remove the base test environment CloudFormation stack, use:
 
-* [OPTIONAL] To remove the base test environment cloud formation stack post testing:
-
-``./test_infra/scripts/delete-base.sh``
+``(cd test_infra/scripts && uv run --frozen bash ./delete-stack.sh base)``
 
 ### Full test environment
 
-**DISCLAIMER**: Make sure you know what you are doing. These steps will charge some services on your AWS account and require a minimum security skill to keep your environment safe.
+**DISCLAIMER**: You will incur a cost for some of the services used in your AWS account. A basic understanding of AWS security principles is highly recommended.
 
-**DISCLAIMER**: This environment contains Aurora MySQL, Aurora PostgreSQL and Redshift (single-node) clusters which will incur cost while running.
+**DISCLAIMER**: This environment provisions Aurora MySQL, Aurora PostgreSQL, Redshift (single-node) clusters which may incur a significant cost while running.
 
-* Pick up a Linux or MacOS.
-* Install Python 3.7, 3.8 or 3.9
-* Fork the AWS Data Wrangler repository and clone that into your development environment
-* Go to the project's directory create a Python's virtual environment for the project
-
-`python -m venv .venv && source .venv/bin/activate`
-
-* Then run the command bellow to install all dependencies:
-
-``pip install -r requirements-dev.txt``
-
-* Go to the ``test_infra`` directory
-
-``cd test_infra``
-
-* Install CDK dependencies:
-
-``pip install -r requirements.txt``
-
-* [OPTIONAL] Set AWS_DEFAULT_REGION to define the region the Full Test envrioment will deploy into. You may want to choose a region which you don't currently use:
+*OPTIONAL*: Set the `AWS_DEFAULT_REGION` environment variable to define the AWS region where the infrastructure is deployed:
 
 ``export AWS_DEFAULT_REGION=ap-northeast-1``
 
-* Go to the ``scripts`` directory
+Infrastructure is deployed with the AWS CDK. Follow this [guide](https://docs.aws.amazon.com/cdk/v2/guide/getting_started.html) to install it if it's missing.
 
-``cd scripts``
+Navigate to the ``test_infra`` directory and install CDK dependencies
 
-* Deploy the Cloudformation templates `base.yaml` and `databases.yaml`. This step could take about 15 minutes to deploy.
+```
+cd test_infra
+uv sync --frozen --no-install-project
+```
 
-``./deploy-base.sh``
-``./deploy-databases.sh``
+Deploy the `base` and `databases` CDK stacks. This step could take 15 minutes to complete.
 
-* Go to the `EC2 -> SecurityGroups` console, open the `aws-data-wrangler-*` security group and configure to accept your IP from any TCP port.
+```
+(cd scripts && uv run --frozen bash ./deploy-stack.sh base)
+(cd scripts && uv run --frozen bash ./deploy-stack.sh databases)
+```
+
+*OPTIONAL*: Deploy the `opensearch` CDK stack (if you need to test against the Amazon OpenSearch Service). This step could take 15 minutes to complete.
+
+``(cd scripts && uv run --frozen bash ./deploy-stack.sh opensearch)``
+
+Go to the `EC2 -> SecurityGroups` console, open the `aws-sdk-pandas-*` security group and configure it to accept your IP from any TCP port.
   - Alternatively run:
   
-  ``./security-group-databases-add-local-ip.sh``
+  ``./scripts/security-group-databases-add-local-ip.sh``
   
   - Check local IP was applied:
   
-  ``./security-group-databases-check.sh``
+  ``./scripts/security-group-databases-check.sh``
 
-``P.S Make sure that your security group will not be open to the World! Configure your security group to only give access for your IP.``
+**P.S Make sure that your security group will not be open to the World! Configure your security group to only give access to your IP.**
 
-* Return to the project root directory
+Return to the project root directory
 
-``cd ../../``
+``cd ../``
 
-* [OPTIONAL] If you intend to run all test, you also need to make sure that you have Amazon QuickSight activated and your AWS user must be register on that.
+*OPTIONAL*: If you intend to run all tests, you must also ensure that Amazon QuickSight is activated and your AWS user/role is registered.
 
-* Run the validation script:
+To run a specific test:
 
-``./validate.sh``
+``uv run --frozen pytest tests/unit/test_mysql.py::test_read_sql_query_simple``
 
-* To run a specific test function:
+To run all database MySQL tests (Using 8 parallel processes):
 
-``pytest tests/test_db.py::test_sql``
+``uv run --frozen pytest -n 8 tests/unit/test_mysql.py``
 
-* To run all database test functions (Using 8 parallel processes):
+To run all tests for all python versions (assuming Amazon QuickSight is activated and the optional stack deployed):
 
-``pytest -n 8 tests/test_db.py``
+``uv run --frozen bash ./test.sh``
 
-* To run all data lake test functions for all python versions (Only if Amazon QuickSight is activated):
+*OPTIONAL*: To destroy stacks use:
 
-``./test.sh``
-
-* [OPTIONAL] To remove the base test environment cloud formation stack post testing:
-
-``./test_infra/scripts/delete-base.sh``
-
-``./test_infra/scripts/delete-databases.sh``
+``(cd test_infra/scripts && uv run --frozen bash ./delete-stack.sh STACK_NAME)``
 
 ## Recommended Visual Studio Code Recommended setting
 
@@ -269,11 +241,11 @@ or
 ## Common Errors
 
 Check the file below to check the common errors and solutions
-[ERRORS](https://github.com/awslabs/aws-data-wrangler/blob/main/CONTRIBUTING_COMMON_ERRORS.md)
+[ERRORS](https://github.com/aws/aws-sdk-pandas/blob/main/CONTRIBUTING_COMMON_ERRORS.md)
 
-## Bumping version
-When there is a new release you can use `bump2version` for updating the version number in relevant files.
-You can run `bump2version major|minor|patch` in the top directory and the following steps will be executed:
-- The version number in all files which are listed in `.bumpversion.cfg` is updated
+## Bumping the version
+When there is a new release you can use `bump-my-version` for updating the version number in relevant files.
+You can run `bump-my-version major|minor|patch` in the top directory and the following steps will be executed:
+- The version number in all files which are listed in `.bumpversion.toml` is updated
 - A new commit with message `Bump version: {current_version} → {new_version}` is created
 - A new Git tag `{new_version}` is created

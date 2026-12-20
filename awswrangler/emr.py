@@ -1,18 +1,64 @@
 """EMR (Elastic Map Reduce) module."""
-# pylint: disable=line-too-long
+
+from __future__ import annotations
 
 import logging
 import pprint
-from typing import Any, Dict, List, Optional, Union, cast
+import re
+import warnings
+from typing import Any, Literal, cast
 
 import boto3
+import botocore.exceptions
 
 from awswrangler import _utils, exceptions, sts
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
 
+_ActionOnFailureLiteral = Literal["TERMINATE_JOB_FLOW", "TERMINATE_CLUSTER", "CANCEL_AND_WAIT", "CONTINUE"]
+
+
+def _normalize_bootstrap_actions(
+    bootstraps_paths: list[str | dict[str, Any]] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Normalize bootstrap actions to the EMR API format.
+
+    Accepts plain script paths (``str``) for backwards compatibility and
+    dictionaries with script metadata. Dictionaries use the flat format
+    ``{"Path": ..., "Args": [...], "Name": ...}``, where ``Args`` and
+    ``Name`` are optional (``Name`` defaults to the script path).
+    """
+    if not bootstraps_paths:
+        return None
+
+    actions: list[dict[str, Any]] = []
+    for bootstrap in bootstraps_paths:
+        if isinstance(bootstrap, str):
+            actions.append({"Name": bootstrap, "ScriptBootstrapAction": {"Path": bootstrap}})
+            continue
+
+        if not isinstance(bootstrap, dict):
+            raise exceptions.InvalidArgumentValue(
+                "Each bootstrap action must be either a string path or a dictionary with 'Path'."
+            )
+
+        path: str | None = cast(str | None, bootstrap.get("Path"))
+        if path is None:
+            raise exceptions.InvalidArgumentValue("Bootstrap action dictionaries must include 'Path'.")
+        action_name: str = cast(str, bootstrap.get("Name", path))
+        script_bootstrap_action: dict[str, Any] = {"Path": path}
+        args: list[str] | None = cast(list[str] | None, bootstrap.get("Args"))
+        if args is not None:
+            script_bootstrap_action["Args"] = args
+        actions.append({"Name": action_name, "ScriptBootstrapAction": script_bootstrap_action})
+
+    return actions
+
+
 def _get_ecr_credentials_refresh_content(region: str) -> str:
+    if re.fullmatch(r"[a-z0-9-]+", region) is None:
+        raise exceptions.InvalidArgumentValue(f"Invalid AWS region: {region}")
     return f"""
 import subprocess
 from pyspark.sql import SparkSession
@@ -30,15 +76,52 @@ print("done!")
     """
 
 
+def _verify_bucket_ownership(
+    bucket_name: str,
+    account_id: str,
+    boto3_session: boto3.Session | None = None,
+) -> None:
+    """Verify that *bucket_name* is owned by *account_id*.
+
+    Uses ``HeadBucket`` with ``ExpectedBucketOwner`` so that S3 returns 403
+    when the bucket belongs to a different account, preventing data from being
+    read from or written to a squatted bucket.
+    """
+    client_s3 = _utils.client(service_name="s3", session=boto3_session)
+    try:
+        client_s3.head_bucket(Bucket=bucket_name, ExpectedBucketOwner=account_id)
+    except botocore.exceptions.ClientError as err:
+        code = err.response.get("Error", {}).get("Code")
+        if code in ("403", "AccessDenied", "Forbidden"):
+            raise exceptions.InvalidArgumentValue(
+                f"Could not verify that S3 bucket '{bucket_name}' is owned by account {account_id}: "
+                f"either the bucket belongs to another account or the caller lacks `s3:ListBucket` on it. "
+                f"Refusing to use it as the EMR logging path to prevent cross-account data leakage. "
+                f"Pass an explicit `logging_s3_path` to a bucket you own instead."
+            ) from err
+        if code in ("404", "NoSuchBucket", "NotFound"):
+            raise exceptions.InvalidArgumentValue(
+                f"S3 bucket '{bucket_name}' does not exist. "
+                f"Create it in account {account_id} first, or pass an explicit "
+                f"`logging_s3_path` to an existing bucket you own."
+            ) from err
+        raise
+
+
 def _get_default_logging_path(
-    subnet_id: Optional[str] = None,
-    account_id: Optional[str] = None,
-    region: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
+    subnet_id: str | None = None,
+    account_id: str | None = None,
+    region: str | None = None,
+    boto3_session: boto3.Session | None = None,
 ) -> str:
     """Get EMR default logging path.
 
     E.g. "s3://aws-logs-{account_id}-{region}/elasticmapreduce/"
+
+    The bucket name is derived from the caller's account ID and region.
+    Because S3 bucket names are global, this function emits a warning
+    encouraging callers to pass an explicit ``logging_s3_path`` instead
+    of relying on the predictable default.
 
     Parameters
     ----------
@@ -65,7 +148,6 @@ def _get_default_logging_path(
 
     """
     if account_id is None:
-        boto3_session = _utils.ensure_session(session=boto3_session)
         _account_id: str = sts.get_account_id(boto3_session=boto3_session)
     else:
         _account_id = account_id
@@ -74,11 +156,41 @@ def _get_default_logging_path(
     elif (region is None) and (subnet_id is None):
         raise exceptions.InvalidArgumentCombination("You must pass region or subnet_id or both.")
     else:
-        _region = region  # type: ignore
+        _region = cast(str, region)
+    warnings.warn(
+        "No `logging_s3_path` was provided. Falling back to the default bucket "
+        f"`aws-logs-{_account_id}-{_region}`. Because S3 bucket names are global, this "
+        "predictable name could be claimed by another account; its ownership is verified "
+        "before use, but passing an explicit `logging_s3_path` is recommended.",
+        UserWarning,
+        stacklevel=2,
+    )
     return f"s3://aws-logs-{_account_id}-{_region}/elasticmapreduce/"
 
 
-def _build_cluster_args(**pars: Any) -> Dict[str, Any]:  # pylint: disable=too-many-branches,too-many-statements
+def _get_emr_classification_lib(emr_version: str) -> str:
+    """Parse emr release string.
+
+    Parse emr release string and return its corresponding Classification
+    configuration string. i.e. log4j or log4j2.
+
+    Parameters
+    ----------
+        emr_version: emr release string
+
+    Returns
+    -------
+        A string mentioning the appropriate classification lib based on the emr release.
+    """
+    matches = re.findall(r"(\d.\d.\d)", emr_version)
+    number = 670
+    if matches:
+        number = int(matches[0].replace(".", ""))
+
+    return "spark-log4j2" if number > 670 else "spark-log4j"
+
+
+def _build_cluster_args(**pars: Any) -> dict[str, Any]:  # noqa: PLR0912,PLR0915
     account_id: str = sts.get_account_id(boto3_session=pars["boto3_session"])
     region: str = _utils.get_region_from_session(boto3_session=pars["boto3_session"])
 
@@ -87,10 +199,12 @@ def _build_cluster_args(**pars: Any) -> Dict[str, Any]:  # pylint: disable=too-m
         pars["logging_s3_path"] = _get_default_logging_path(
             subnet_id=None, account_id=account_id, region=region, boto3_session=pars["boto3_session"]
         )
+        logging_bucket, _ = _utils.parse_path(pars["logging_s3_path"])
+        _verify_bucket_ownership(logging_bucket, account_id, boto3_session=pars["boto3_session"])
 
-    spark_env: Optional[Dict[str, str]] = None
-    yarn_env: Optional[Dict[str, str]] = None
-    livy_env: Optional[Dict[str, str]] = None
+    spark_env: dict[str, str] | None = None
+    yarn_env: dict[str, str] | None = None
+    livy_env: dict[str, str] | None = None
 
     if pars["spark_pyarrow"] is True:
         if pars["spark_defaults"] is None:
@@ -114,7 +228,7 @@ def _build_cluster_args(**pars: Any) -> Dict[str, Any]:  # pylint: disable=too-m
         else:
             pars["spark_defaults"]["spark.jars"] = paths
 
-    args: Dict[str, Any] = {
+    args: dict[str, Any] = {
         "Name": pars["cluster_name"],
         "LogUri": pars["logging_s3_path"],
         "ReleaseLabel": pars["emr_release"],
@@ -127,7 +241,16 @@ def _build_cluster_args(**pars: Any) -> Dict[str, Any]:  # pylint: disable=too-m
             "Ec2SubnetId": pars["subnet_id"],
             "InstanceFleets": [],
         },
+        "StepConcurrencyLevel": pars["step_concurrency_level"],
     }
+
+    # Auto Termination Policy
+    if pars["auto_termination_policy"] is not None:
+        args["AutoTerminationPolicy"] = pars["auto_termination_policy"]
+
+    # Custom AMI
+    if pars["custom_ami_id"] is not None:
+        args["CustomAmiId"] = pars["custom_ami_id"]
 
     # EC2 Key Pair
     if pars["key_pair_name"] is not None:
@@ -146,15 +269,24 @@ def _build_cluster_args(**pars: Any) -> Dict[str, Any]:  # pylint: disable=too-m
         args["Instances"]["ServiceAccessSecurityGroup"] = pars["security_group_service_access"]
 
     # Configurations
-    args["Configurations"] = [
-        {"Classification": "spark-log4j", "Properties": {"log4j.rootCategory": f"{pars['spark_log_level']}, console"}}
-    ]
+    args["Configurations"] = (
+        [
+            {
+                "Classification": _get_emr_classification_lib(pars["emr_release"]),
+                "Properties": {"log4j.rootCategory": f"{pars['spark_log_level']}, console"},
+            }
+        ]
+        if not pars["configurations"]
+        else pars["configurations"]
+    )
     if pars["docker"] is True:
-        if pars.get("extra_registries") is None:
-            extra_registries: List[str] = []
+        if pars.get("extra_public_registries") is None:
+            extra_public_registries: list[str] = []
         else:
-            extra_registries = pars["extra_registries"]
-        registries: str = f"local,centos,{account_id}.dkr.ecr.{region}.amazonaws.com,{','.join(extra_registries)}"
+            extra_public_registries = pars["extra_public_registries"]
+        registries: str = (
+            f"local,centos,{account_id}.dkr.ecr.{region}.amazonaws.com,{','.join(extra_public_registries)}"
+        )
         registries = registries[:-1] if registries.endswith(",") else registries
         args["Configurations"].append(
             {
@@ -202,16 +334,16 @@ def _build_cluster_args(**pars: Any) -> Dict[str, Any]:  # pylint: disable=too-m
             {
                 "Classification": "spark-hive-site",
                 "Properties": {
-                    "hive.metastore.client.factory.class": "com.amazonaws.glue.catalog.metastore.AWSGlueDataCatalogHiveClientFactory"  # noqa
+                    "hive.metastore.client.factory.class": "com.amazonaws.glue.catalog.metastore.AWSGlueDataCatalogHiveClientFactory"
                 },
                 "Configurations": [],
             }
         )
     if pars["hive_glue_catalog"] is True:
-        hive_conf: Dict[str, Any] = {"Classification": "hive-site", "Properties": {}, "Configurations": []}
-        hive_conf["Properties"][
-            "hive.metastore.client.factory.class"
-        ] = "com.amazonaws.glue.catalog.metastore.AWSGlueDataCatalogHiveClientFactory"
+        hive_conf: dict[str, Any] = {"Classification": "hive-site", "Properties": {}, "Configurations": []}
+        hive_conf["Properties"]["hive.metastore.client.factory.class"] = (
+            "com.amazonaws.glue.catalog.metastore.AWSGlueDataCatalogHiveClientFactory"
+        )
         args["Configurations"].append(hive_conf)
     if pars["presto_glue_catalog"] is True:
         args["Configurations"].append(
@@ -236,7 +368,7 @@ def _build_cluster_args(**pars: Any) -> Dict[str, Any]:  # pylint: disable=too-m
     if pars["maximize_resource_allocation"] is True:
         args["Configurations"].append({"Classification": "spark", "Properties": {"maximizeResourceAllocation": "true"}})
     if pars["spark_defaults"] is not None:
-        spark_defaults: Dict[str, Union[str, Dict[str, str]]] = {
+        spark_defaults: dict[str, str | dict[str, str]] = {
             "Classification": "spark-defaults",
             "Properties": pars["spark_defaults"],
         }
@@ -250,8 +382,9 @@ def _build_cluster_args(**pars: Any) -> Dict[str, Any]:  # pylint: disable=too-m
         args["Applications"] = [{"Name": x} for x in pars["applications"]]
 
     # Bootstraps
-    if pars["bootstraps_paths"]:
-        args["BootstrapActions"] = [{"Name": x, "ScriptBootstrapAction": {"Path": x}} for x in pars["bootstraps_paths"]]
+    bootstrap_actions: list[dict[str, Any]] | None = _normalize_bootstrap_actions(pars["bootstraps_paths"])
+    if bootstrap_actions is not None:
+        args["BootstrapActions"] = bootstrap_actions
 
     # Debugging and Steps
     if (pars["debugging"] is True) or (pars["steps"] is not None):
@@ -271,7 +404,7 @@ def _build_cluster_args(**pars: Any) -> Dict[str, Any]:  # pylint: disable=too-m
     timeout_action_master: str = (
         "SWITCH_TO_ON_DEMAND" if pars["spot_timeout_to_on_demand_master"] else "TERMINATE_CLUSTER"
     )
-    fleet_master: Dict[str, Any] = {
+    fleet_master: dict[str, Any] = {
         "Name": "MASTER",
         "InstanceFleetType": "MASTER",
         "TargetOnDemandCapacity": pars["instance_num_on_demand_master"],
@@ -305,7 +438,7 @@ def _build_cluster_args(**pars: Any) -> Dict[str, Any]:  # pylint: disable=too-m
     # Core Instance Fleet
     if (pars["instance_num_spot_core"] > 0) or pars["instance_num_on_demand_core"] > 0:
         timeout_action_core = "SWITCH_TO_ON_DEMAND" if pars["spot_timeout_to_on_demand_core"] else "TERMINATE_CLUSTER"
-        fleet_core: Dict[str, Any] = {
+        fleet_core: dict[str, Any] = {
             "Name": "CORE",
             "InstanceFleetType": "CORE",
             "TargetOnDemandCapacity": pars["instance_num_on_demand_core"],
@@ -344,7 +477,7 @@ def _build_cluster_args(**pars: Any) -> Dict[str, Any]:  # pylint: disable=too-m
         timeout_action_task: str = (
             "SWITCH_TO_ON_DEMAND" if pars["spot_timeout_to_on_demand_task"] else "TERMINATE_CLUSTER"
         )
-        fleet_task: Dict[str, Any] = {
+        fleet_task: dict[str, Any] = {
             "Name": "TASK",
             "InstanceFleetType": "TASK",
             "TargetOnDemandCapacity": pars["instance_num_on_demand_task"],
@@ -378,6 +511,9 @@ def _build_cluster_args(**pars: Any) -> Dict[str, Any]:  # pylint: disable=too-m
             }
         args["Instances"]["InstanceFleets"].append(fleet_task)
 
+    if pars["security_configuration"]:
+        args["SecurityConfiguration"] = pars["security_configuration"]
+
     # Tags
     if pars["tags"] is not None:
         args["Tags"] = [{"Key": k, "Value": v} for k, v in pars["tags"].items()]
@@ -386,11 +522,11 @@ def _build_cluster_args(**pars: Any) -> Dict[str, Any]:  # pylint: disable=too-m
     return args
 
 
-def create_cluster(  # pylint: disable=too-many-arguments,too-many-locals,unused-argument
+def create_cluster(  # noqa: PLR0913, PLR0917
     subnet_id: str,
     cluster_name: str = "my-emr-cluster",
-    logging_s3_path: Optional[str] = None,
-    emr_release: str = "emr-6.0.0",
+    logging_s3_path: str | None = None,
+    emr_release: str = "emr-6.7.0",
     emr_ec2_role: str = "EMR_EC2_DefaultRole",
     emr_role: str = "EMR_DefaultRole",
     instance_type_master: str = "r5.xlarge",
@@ -422,29 +558,34 @@ def create_cluster(  # pylint: disable=too-many-arguments,too-many-locals,unused
     consistent_view_retry_seconds: int = 10,
     consistent_view_retry_count: int = 5,
     consistent_view_table_name: str = "EmrFSMetadata",
-    bootstraps_paths: Optional[List[str]] = None,
+    bootstraps_paths: list[str | dict[str, Any]] | None = None,
     debugging: bool = True,
-    applications: Optional[List[str]] = None,
+    applications: list[str] | None = None,
     visible_to_all_users: bool = True,
-    key_pair_name: Optional[str] = None,
-    security_group_master: Optional[str] = None,
-    security_groups_master_additional: Optional[List[str]] = None,
-    security_group_slave: Optional[str] = None,
-    security_groups_slave_additional: Optional[List[str]] = None,
-    security_group_service_access: Optional[str] = None,
+    key_pair_name: str | None = None,
+    security_group_master: str | None = None,
+    security_groups_master_additional: list[str] | None = None,
+    security_group_slave: str | None = None,
+    security_groups_slave_additional: list[str] | None = None,
+    security_group_service_access: str | None = None,
+    security_configuration: str | None = None,
     docker: bool = False,
-    extra_public_registries: Optional[List[str]] = None,
+    extra_public_registries: list[str] | None = None,
     spark_log_level: str = "WARN",
-    spark_jars_path: Optional[List[str]] = None,
-    spark_defaults: Optional[Dict[str, str]] = None,
+    spark_jars_path: list[str] | None = None,
+    spark_defaults: dict[str, str] | None = None,
     spark_pyarrow: bool = False,
-    custom_classifications: Optional[List[Dict[str, Any]]] = None,
+    custom_classifications: list[dict[str, Any]] | None = None,
     maximize_resource_allocation: bool = False,
-    steps: Optional[List[Dict[str, Any]]] = None,
+    steps: list[dict[str, Any]] | None = None,
+    custom_ami_id: str | None = None,
+    step_concurrency_level: int = 1,
     keep_cluster_alive_when_no_steps: bool = True,
     termination_protected: bool = False,
-    tags: Optional[Dict[str, str]] = None,
-    boto3_session: Optional[boto3.Session] = None,
+    auto_termination_policy: dict[str, int] | None = None,
+    tags: dict[str, str] | None = None,
+    boto3_session: boto3.Session | None = None,
+    configurations: list[dict[str, Any]] | None = None,
 ) -> str:
     """Create a EMR cluster with instance fleets configuration.
 
@@ -452,156 +593,177 @@ def create_cluster(  # pylint: disable=too-many-arguments,too-many-locals,unused
 
     Parameters
     ----------
-    subnet_id : str
+    subnet_id
         VPC subnet ID.
-    cluster_name : str
+    cluster_name
         Cluster name.
-    logging_s3_path : str, optional
+    logging_s3_path
         Logging s3 path (e.g. s3://BUCKET_NAME/DIRECTORY_NAME/).
-        If None, the default is `s3://aws-logs-{AccountId}-{RegionId}/elasticmapreduce/`
-    emr_release : str
+        If None, the default is `s3://aws-logs-{AccountId}-{RegionId}/elasticmapreduce/`.
+        Because that bucket name is predictable, its ownership is verified with
+        ``HeadBucket`` (``ExpectedBucketOwner``) before the cluster is created, which
+        requires ``s3:ListBucket`` on the bucket. The bucket must already exist and
+        belong to the caller's account; otherwise an ``InvalidArgumentValue`` is raised.
+    emr_release
         EMR release (e.g. emr-5.28.0).
-    emr_ec2_role : str
+    emr_ec2_role
         IAM role name.
-    emr_role : str
+    emr_role
         IAM role name.
-    instance_type_master : str
+    instance_type_master
         EC2 instance type.
-    instance_type_core : str
+    instance_type_core
         EC2 instance type.
-    instance_type_task : str
+    instance_type_task
         EC2 instance type.
-    instance_ebs_size_master : int
+    instance_ebs_size_master
         Size of EBS in GB.
-    instance_ebs_size_core : int
+    instance_ebs_size_core
         Size of EBS in GB.
-    instance_ebs_size_task : int
+    instance_ebs_size_task
         Size of EBS in GB.
-    instance_num_on_demand_master : int
+    instance_num_on_demand_master
         Number of on demand instances.
-    instance_num_on_demand_core : int
+    instance_num_on_demand_core
         Number of on demand instances.
-    instance_num_on_demand_task : int
+    instance_num_on_demand_task
         Number of on demand instances.
-    instance_num_spot_master : int
+    instance_num_spot_master
         Number of spot instances.
-    instance_num_spot_core : int
+    instance_num_spot_core
         Number of spot instances.
-    instance_num_spot_task : int
+    instance_num_spot_task
         Number of spot instances.
-    spot_bid_percentage_of_on_demand_master : int
+    spot_bid_percentage_of_on_demand_master
         The bid price, as a percentage of On-Demand price.
-    spot_bid_percentage_of_on_demand_core : int
+    spot_bid_percentage_of_on_demand_core
         The bid price, as a percentage of On-Demand price.
-    spot_bid_percentage_of_on_demand_task : int
+    spot_bid_percentage_of_on_demand_task
         The bid price, as a percentage of On-Demand price.
-    spot_provisioning_timeout_master : int
+    spot_provisioning_timeout_master
         The spot provisioning timeout period in minutes.
         If Spot instances are not provisioned within this time period,
         the TimeOutAction is taken. Minimum value is 5 and maximum value is 1440.
         The timeout applies only during initial provisioning,
         when the cluster is first created.
-    spot_provisioning_timeout_core : int
+    spot_provisioning_timeout_core
         The spot provisioning timeout period in minutes.
         If Spot instances are not provisioned within this time period,
         the TimeOutAction is taken. Minimum value is 5 and maximum value is 1440.
         The timeout applies only during initial provisioning,
         when the cluster is first created.
-    spot_provisioning_timeout_task : int
+    spot_provisioning_timeout_task
         The spot provisioning timeout period in minutes.
         If Spot instances are not provisioned within this time period,
         the TimeOutAction is taken. Minimum value is 5 and maximum value is 1440.
         The timeout applies only during initial provisioning,
         when the cluster is first created.
-    spot_timeout_to_on_demand_master : bool
+    spot_timeout_to_on_demand_master
         After a provisioning timeout should the cluster switch to
         on demand or shutdown?
-    spot_timeout_to_on_demand_core : bool
+    spot_timeout_to_on_demand_core
         After a provisioning timeout should the cluster switch to
         on demand or shutdown?
-    spot_timeout_to_on_demand_task : bool
+    spot_timeout_to_on_demand_task
         After a provisioning timeout should the cluster switch to
         on demand or shutdown?
-    python3 : bool
+    python3
         Python 3 Enabled?
-    spark_glue_catalog : bool
+    spark_glue_catalog
         Spark integration with Glue Catalog?
-    hive_glue_catalog : bool
+    hive_glue_catalog
         Hive integration with Glue Catalog?
-    presto_glue_catalog : bool
+    presto_glue_catalog
         Presto integration with Glue Catalog?
-    consistent_view : bool
+    consistent_view
         Consistent view allows EMR clusters to check for
         list and read-after-write consistency for
         Amazon S3 objects written by or synced with EMRFS.
         https://docs.aws.amazon.com/emr/latest/ManagementGuide/emr-plan-consistent-view.html
-    consistent_view_retry_seconds : int
+    consistent_view_retry_seconds
         Delay between the tries (seconds).
-    consistent_view_retry_count : int
+    consistent_view_retry_count
         Number of tries.
-    consistent_view_table_name : str
+    consistent_view_table_name
         Name of the DynamoDB table to store the consistent view data.
-    bootstraps_paths : List[str], optional
-        Bootstraps paths (e.g ["s3://BUCKET_NAME/script.sh"]).
-    debugging : bool
+    bootstraps_paths
+        Bootstrap actions.
+        You can pass script paths (e.g. ["s3://BUCKET_NAME/script.sh"]) or dictionaries
+        with script arguments (e.g. [{"Name": "install-deps", "Path": "s3://BUCKET_NAME/script.sh",
+        "Args": ["--foo", "bar"]}]). ``Args`` and ``Name`` are optional; ``Name``
+        defaults to the script path.
+    debugging
         Debugging enabled?
-    applications : List[str], optional
+    applications
         List of applications (e.g ["Hadoop", "Spark", "Ganglia", "Hive"]).
         If None, ["Spark"] will be considered.
-    visible_to_all_users : bool
+    visible_to_all_users
         True or False.
-    key_pair_name : str, optional
+    key_pair_name
         Key pair name.
-    security_group_master : str, optional
+    security_group_master
         The identifier of the Amazon EC2 security group for the master node.
-    security_groups_master_additional : str, optional
+    security_groups_master_additional
         A list of additional Amazon EC2 security group IDs for the master node.
-    security_group_slave : str, optional
+    security_group_slave
         The identifier of the Amazon EC2 security group for
         the core and task nodes.
-    security_groups_slave_additional : str, optional
+    security_groups_slave_additional
         A list of additional Amazon EC2 security group IDs for
         the core and task nodes.
-    security_group_service_access : str, optional
+    security_group_service_access
         The identifier of the Amazon EC2 security group for the Amazon EMR
         service to access clusters in VPC private subnets.
-    docker : bool
+    security_configuration:str, optional
+        The name of a security configuration to apply to the cluster.
+    docker
         Enable Docker Hub and ECR registries access.
-    extra_public_registries: List[str], optional
+    extra_public_registries
         Additional docker registries.
-    spark_log_level : str
+    spark_log_level
         log4j.rootCategory log level (ALL, DEBUG, INFO, WARN, ERROR, FATAL, OFF, TRACE).
-    spark_jars_path : List[str], optional
+    spark_jars_path
         spark.jars e.g. [s3://.../foo.jar, s3://.../boo.jar]
         https://spark.apache.org/docs/latest/configuration.html
-    spark_defaults : Dict[str, str], optional
+    spark_defaults
         https://docs.aws.amazon.com/emr/latest/ReleaseGuide/emr-spark-configure.html#spark-defaults
-    spark_pyarrow : bool
+    spark_pyarrow
         Enable PySpark to use PyArrow behind the scenes.
         P.S. You must install pyarrow by your self via bootstrap
-    custom_classifications: List[Dict[str, Any]], optional
+    custom_classifications
         Extra classifications.
-    maximize_resource_allocation : bool
+    maximize_resource_allocation
         Configure your executors to utilize the maximum resources possible
         https://docs.aws.amazon.com/emr/latest/ReleaseGuide/emr-spark-configure.html#emr-spark-maximizeresourceallocation
-    steps : List[Dict[str, Any]], optional
+    custom_ami_id
+        The custom AMI ID to use for the provisioned instance group
+    steps
         Steps definitions (Obs : str Use EMR.build_step() to build it)
-    keep_cluster_alive_when_no_steps : bool
+    keep_cluster_alive_when_no_steps
         Specifies whether the cluster should
         remain available after completing all steps
-    termination_protected : bool
+    termination_protected
         Specifies whether the Amazon EC2 instances in the cluster are
         protected from termination by API calls, user intervention,
         or in the event of a job-flow error.
-    tags : Dict[str, str], optional
+    auto_termination_policy
+        Specifies the auto-termination policy that is attached to an Amazon EMR cluster
+        eg. auto_termination_policy = {'IdleTimeout': 123}
+        IdleTimeout specifies the amount of idle time in seconds after which the cluster automatically terminates.
+        You can specify a minimum of 60 seconds and a maximum of 604800 seconds (seven days).
+    tags
         Key/Value collection to put on the Cluster.
         e.g. {"foo": "boo", "bar": "xoo"})
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
+    configurations
+        The list of configurations supplied for an EMR cluster instance group.
+
+        By default, adds log4j config as follows:
+        `{"Classification": "spark-log4j", "Properties": {"log4j.rootCategory": f"{pars['spark_log_level']}, console"}}`
 
     Returns
     -------
-    str
         Cluster ID.
 
     Examples
@@ -679,15 +841,14 @@ def create_cluster(  # pylint: disable=too-many-arguments,too-many-locals,unused
 
     """
     applications = ["Spark"] if applications is None else applications
-    boto3_session = _utils.ensure_session(session=boto3_session)
-    args: Dict[str, Any] = _build_cluster_args(**locals())
-    client_emr: boto3.client = _utils.client(service_name="emr", session=boto3_session)
-    response: Dict[str, Any] = client_emr.run_job_flow(**args)
+    args: dict[str, Any] = _build_cluster_args(**locals())
+    client_emr = _utils.client(service_name="emr", session=boto3_session)
+    response = client_emr.run_job_flow(**args)
     _logger.debug("response: \n%s", pprint.pformat(response))
-    return cast(str, response["JobFlowId"])
+    return response["JobFlowId"]
 
 
-def get_cluster_state(cluster_id: str, boto3_session: Optional[boto3.Session] = None) -> str:
+def get_cluster_state(cluster_id: str, boto3_session: boto3.Session | None = None) -> str:
     """Get the EMR cluster state.
 
     Possible states: 'STARTING', 'BOOTSTRAPPING', 'RUNNING',
@@ -696,14 +857,13 @@ def get_cluster_state(cluster_id: str, boto3_session: Optional[boto3.Session] = 
 
     Parameters
     ----------
-    cluster_id : str
+    cluster_id
         Cluster ID.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    str
         State.
 
     Examples
@@ -712,26 +872,21 @@ def get_cluster_state(cluster_id: str, boto3_session: Optional[boto3.Session] = 
     >>> state = wr.emr.get_cluster_state("cluster-id")
 
     """
-    client_emr: boto3.client = _utils.client(service_name="emr", session=boto3_session)
-    response: Dict[str, Any] = client_emr.describe_cluster(ClusterId=cluster_id)
+    client_emr = _utils.client(service_name="emr", session=boto3_session)
+    response = client_emr.describe_cluster(ClusterId=cluster_id)
     _logger.debug("response: \n%s", pprint.pformat(response))
-    return cast(str, response["Cluster"]["Status"]["State"])
+    return response["Cluster"]["Status"]["State"]
 
 
-def terminate_cluster(cluster_id: str, boto3_session: Optional[boto3.Session] = None) -> None:
+def terminate_cluster(cluster_id: str, boto3_session: boto3.Session | None = None) -> None:
     """Terminate EMR cluster.
 
     Parameters
     ----------
-    cluster_id : str
+    cluster_id
         Cluster ID.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
-
-    Returns
-    -------
-    None
-        None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Examples
     --------
@@ -739,28 +894,25 @@ def terminate_cluster(cluster_id: str, boto3_session: Optional[boto3.Session] = 
     >>> wr.emr.terminate_cluster("cluster-id")
 
     """
-    client_emr: boto3.client = _utils.client(service_name="emr", session=boto3_session)
-    response: Dict[str, Any] = client_emr.terminate_job_flows(JobFlowIds=[cluster_id])
+    client_emr = _utils.client(service_name="emr", session=boto3_session)
+    response = client_emr.terminate_job_flows(JobFlowIds=[cluster_id])
     _logger.debug("response: \n%s", pprint.pformat(response))
 
 
-def submit_steps(
-    cluster_id: str, steps: List[Dict[str, Any]], boto3_session: Optional[boto3.Session] = None
-) -> List[str]:
+def submit_steps(cluster_id: str, steps: list[dict[str, Any]], boto3_session: boto3.Session | None = None) -> list[str]:
     """Submit a list of steps.
 
     Parameters
     ----------
-    cluster_id : str
+    cluster_id
         Cluster ID.
-    steps: List[Dict[str, Any]]
+    steps
         Steps definitions (Obs: Use EMR.build_step() to build it).
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    List[str]
         List of step IDs.
 
     Examples
@@ -771,42 +923,41 @@ def submit_steps(
     >>> wr.emr.submit_steps(cluster_id="cluster-id", steps=steps)
 
     """
-    client_emr: boto3.client = _utils.client(service_name="emr", session=boto3_session)
-    response: Dict[str, Any] = client_emr.add_job_flow_steps(JobFlowId=cluster_id, Steps=steps)
+    client_emr = _utils.client(service_name="emr", session=boto3_session)
+    response = client_emr.add_job_flow_steps(JobFlowId=cluster_id, Steps=steps)  # type: ignore[arg-type]
     _logger.debug("response: \n%s", pprint.pformat(response))
-    return cast(List[str], response["StepIds"])
+    return response["StepIds"]
 
 
 def submit_step(
     cluster_id: str,
     command: str,
     name: str = "my-step",
-    action_on_failure: str = "CONTINUE",
+    action_on_failure: _ActionOnFailureLiteral = "CONTINUE",
     script: bool = False,
-    boto3_session: Optional[boto3.Session] = None,
+    boto3_session: boto3.Session | None = None,
 ) -> str:
     """Submit new job in the EMR Cluster.
 
     Parameters
     ----------
-    cluster_id : str
+    cluster_id
         Cluster ID.
-    command : str
+    command
         e.g. 'echo "Hello!"'
         e.g. for script 's3://.../script.sh arg1 arg2'
-    name : str, optional
+    name
         Step name.
-    action_on_failure : str
+    action_on_failure
         'TERMINATE_JOB_FLOW', 'TERMINATE_CLUSTER', 'CANCEL_AND_WAIT', 'CONTINUE'
-    script : bool
+    script
         True for raw command or False for script runner.
         https://docs.aws.amazon.com/emr/latest/ReleaseGuide/emr-commandrunner.html
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    str
         Step ID.
 
     Examples
@@ -816,49 +967,48 @@ def submit_step(
     ...     cluster_id=cluster_id,
     ...     name="step_test",
     ...     command="s3://...script.sh arg1 arg2",
-    ...     script=True)
+    ...     script=True,
+    ... )
 
     """
-    session: boto3.Session = _utils.ensure_session(session=boto3_session)
-    step: Dict[str, Any] = build_step(
-        name=name, command=command, action_on_failure=action_on_failure, script=script, boto3_session=session
+    step: dict[str, Any] = build_step(
+        name=name, command=command, action_on_failure=action_on_failure, script=script, boto3_session=boto3_session
     )
-    client_emr: boto3.client = _utils.client(service_name="emr", session=session)
-    response: Dict[str, Any] = client_emr.add_job_flow_steps(JobFlowId=cluster_id, Steps=[step])
+    client_emr = _utils.client(service_name="emr", session=boto3_session)
+    response = client_emr.add_job_flow_steps(JobFlowId=cluster_id, Steps=[step])  # type: ignore[list-item]
     _logger.debug("response: \n%s", pprint.pformat(response))
-    return cast(str, response["StepIds"][0])
+    return response["StepIds"][0]
 
 
 def build_step(
     command: str,
     name: str = "my-step",
-    action_on_failure: str = "CONTINUE",
+    action_on_failure: _ActionOnFailureLiteral = "CONTINUE",
     script: bool = False,
-    region: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-) -> Dict[str, Any]:
+    region: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> dict[str, Any]:
     """Build the Step structure (dictionary).
 
     Parameters
     ----------
-    command : str
+    command
         e.g. 'echo "Hello!"'
         e.g. for script 's3://.../script.sh arg1 arg2'
-    name : str, optional
+    name
         Step name.
-    action_on_failure : str
+    action_on_failure
         'TERMINATE_JOB_FLOW', 'TERMINATE_CLUSTER', 'CANCEL_AND_WAIT', 'CONTINUE'
-    script : bool
+    script
         False for raw command or True for script runner.
         https://docs.aws.amazon.com/emr/latest/ReleaseGuide/emr-commandrunner.html
-    region: str, optional
+    region
         Region name to not get it from boto3.Session. (e.g. `us-east-1`)
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    Dict[str, Any]
         Step structure.
 
     Examples
@@ -877,7 +1027,7 @@ def build_step(
         else:
             _region = _utils.get_region_from_session(boto3_session=boto3_session, default_region="us-east-1")
         jar = f"s3://{_region}.elasticmapreduce/libs/script-runner/script-runner.jar"
-    step: Dict[str, Any] = {
+    step: dict[str, Any] = {
         "Name": name,
         "ActionOnFailure": action_on_failure,
         "HadoopJarStep": {"Jar": jar, "Args": command.split(" ")},
@@ -885,7 +1035,7 @@ def build_step(
     return step
 
 
-def get_step_state(cluster_id: str, step_id: str, boto3_session: Optional[boto3.Session] = None) -> str:
+def get_step_state(cluster_id: str, step_id: str, boto3_session: boto3.Session | None = None) -> str:
     """Get EMR step state.
 
     Possible states: 'PENDING', 'CANCEL_PENDING', 'RUNNING',
@@ -893,16 +1043,15 @@ def get_step_state(cluster_id: str, step_id: str, boto3_session: Optional[boto3.
 
     Parameters
     ----------
-    cluster_id : str
+    cluster_id
         Cluster ID.
-    step_id : str
+    step_id
         Step ID.
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    str
         State.
 
     Examples
@@ -911,31 +1060,33 @@ def get_step_state(cluster_id: str, step_id: str, boto3_session: Optional[boto3.
     >>> state = wr.emr.get_step_state("cluster-id", "step-id")
 
     """
-    client_emr: boto3.client = _utils.client(service_name="emr", session=boto3_session)
-    response: Dict[str, Any] = client_emr.describe_step(ClusterId=cluster_id, StepId=step_id)
+    client_emr = _utils.client(service_name="emr", session=boto3_session)
+    response = client_emr.describe_step(ClusterId=cluster_id, StepId=step_id)
     _logger.debug("response: \n%s", pprint.pformat(response))
-    return cast(str, response["Step"]["Status"]["State"])
+    return response["Step"]["Status"]["State"]
 
 
 def submit_ecr_credentials_refresh(
-    cluster_id: str, path: str, action_on_failure: str = "CONTINUE", boto3_session: Optional[boto3.Session] = None
+    cluster_id: str,
+    path: str,
+    action_on_failure: _ActionOnFailureLiteral = "CONTINUE",
+    boto3_session: boto3.Session | None = None,
 ) -> str:
     """Update internal ECR credentials.
 
     Parameters
     ----------
-    cluster_id : str
+    cluster_id
         Cluster ID.
-    path : str
-        Amazon S3 path where Wrangler will stage the script ecr_credentials_refresh.py (e.g. s3://bucket/emr/)
-    action_on_failure : str
+    path
+        Amazon S3 path where awswrangler will stage the script ecr_credentials_refresh.py (e.g. s3://bucket/emr/)
+    action_on_failure
         'TERMINATE_JOB_FLOW', 'TERMINATE_CLUSTER', 'CANCEL_AND_WAIT', 'CONTINUE'
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    str
         Step ID.
 
     Examples
@@ -946,8 +1097,7 @@ def submit_ecr_credentials_refresh(
     """
     path = path[:-1] if path.endswith("/") else path
     path_script: str = f"{path}/ecr_credentials_refresh.py"
-    session: boto3.Session = _utils.ensure_session(session=boto3_session)
-    client_s3: boto3.client = _utils.client(service_name="s3", session=session)
+    client_s3 = _utils.client(service_name="s3", session=boto3_session)
     bucket, key = _utils.parse_path(path=path_script)
     region: str = _utils.get_region_from_session(boto3_session=boto3_session)
     client_s3.put_object(
@@ -955,46 +1105,48 @@ def submit_ecr_credentials_refresh(
     )
     command: str = f"spark-submit --deploy-mode cluster {path_script}"
     name: str = "ECR Credentials Refresh"
-    step: Dict[str, Any] = build_step(
-        name=name, command=command, action_on_failure=action_on_failure, script=False, boto3_session=session
+    step: dict[str, Any] = build_step(
+        name=name, command=command, action_on_failure=action_on_failure, script=False, boto3_session=boto3_session
     )
-    client_emr: boto3.client = _utils.client(service_name="emr", session=session)
-    response: Dict[str, Any] = client_emr.add_job_flow_steps(JobFlowId=cluster_id, Steps=[step])
+    client_emr = _utils.client(service_name="emr", session=boto3_session)
+    response = client_emr.add_job_flow_steps(JobFlowId=cluster_id, Steps=[step])  # type: ignore[list-item]
     _logger.debug("response: \n%s", pprint.pformat(response))
-    return cast(str, response["StepIds"][0])
+    return response["StepIds"][0]
 
 
 def build_spark_step(
     path: str,
-    deploy_mode: str = "cluster",
-    docker_image: Optional[str] = None,
+    args: list[str] | None = None,
+    deploy_mode: Literal["cluster", "client"] = "cluster",
+    docker_image: str | None = None,
     name: str = "my-step",
-    action_on_failure: str = "CONTINUE",
-    region: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
-) -> Dict[str, Any]:
+    action_on_failure: _ActionOnFailureLiteral = "CONTINUE",
+    region: str | None = None,
+    boto3_session: boto3.Session | None = None,
+) -> dict[str, Any]:
     """Build the Step structure (dictionary).
 
     Parameters
     ----------
-    path : str
+    path
         Script path. (e.g. s3://bucket/app.py)
-    deploy_mode : str
+    args
+        CLI args to use with script
+    deploy_mode
         "cluster" | "client"
-    docker_image : str, optional
+    docker_image
         e.g. "{ACCOUNT_ID}.dkr.ecr.{REGION}.amazonaws.com/{IMAGE_NAME}:{TAG}"
-    name : str, optional
+    name
         Step name.
-    action_on_failure : str
+    action_on_failure
         'TERMINATE_JOB_FLOW', 'TERMINATE_CLUSTER', 'CANCEL_AND_WAIT', 'CONTINUE'
-    region: str, optional
+    region
         Region name to not get it from boto3.Session. (e.g. `us-east-1`)
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    Dict[str, Any]
         Step structure.
 
     Examples
@@ -1008,12 +1160,13 @@ def build_spark_step(
     >>> )
 
     """
+    script_args = " ".join(args) if args else ""
     if docker_image is None:
-        cmd: str = f"spark-submit --deploy-mode {deploy_mode} {path}"
+        cmd: str = f"spark-submit --deploy-mode {deploy_mode} {path} {script_args}"
     else:
         config: str = "hdfs:///user/hadoop/config.json"
         cmd = (
-            f"spark-submit --deploy-mode cluster "
+            f"spark-submit --deploy-mode {deploy_mode} "
             f"--conf spark.executorEnv.YARN_CONTAINER_RUNTIME_TYPE=docker "
             f"--conf spark.executorEnv.YARN_CONTAINER_RUNTIME_DOCKER_IMAGE={docker_image} "
             f"--conf spark.executorEnv.YARN_CONTAINER_RUNTIME_DOCKER_CLIENT_CONFIG={config} "
@@ -1022,7 +1175,7 @@ def build_spark_step(
             f"--conf spark.yarn.appMasterEnv.YARN_CONTAINER_RUNTIME_DOCKER_IMAGE={docker_image} "
             f"--conf spark.yarn.appMasterEnv.YARN_CONTAINER_RUNTIME_DOCKER_CLIENT_CONFIG={config} "
             f"--conf spark.yarn.appMasterEnv.YARN_CONTAINER_RUNTIME_DOCKER_MOUNTS=/etc/passwd:/etc/passwd:ro "
-            f"{path}"
+            f"{path} {script_args}"
         )
     return build_step(
         command=cmd,
@@ -1037,37 +1190,40 @@ def build_spark_step(
 def submit_spark_step(
     cluster_id: str,
     path: str,
-    deploy_mode: str = "cluster",
-    docker_image: Optional[str] = None,
+    args: list[str] | None = None,
+    deploy_mode: Literal["cluster", "client"] = "cluster",
+    docker_image: str | None = None,
     name: str = "my-step",
-    action_on_failure: str = "CONTINUE",
-    region: Optional[str] = None,
-    boto3_session: Optional[boto3.Session] = None,
+    action_on_failure: _ActionOnFailureLiteral = "CONTINUE",
+    region: str | None = None,
+    boto3_session: boto3.Session | None = None,
 ) -> str:
     """Submit Spark Step.
 
     Parameters
     ----------
-    cluster_id : str
+    cluster_id
         Cluster ID.
-    path : str
+    path
         Script path. (e.g. s3://bucket/app.py)
-    deploy_mode : str
+    args
+        CLI args to use with script
+        eg. args = ["--name", "hello-world"]
+    deploy_mode
         "cluster" | "client"
-    docker_image : str, optional
+    docker_image
         e.g. "{ACCOUNT_ID}.dkr.ecr.{REGION}.amazonaws.com/{IMAGE_NAME}:{TAG}"
-    name : str, optional
+    name
         Step name.
-    action_on_failure : str
+    action_on_failure
         'TERMINATE_JOB_FLOW', 'TERMINATE_CLUSTER', 'CANCEL_AND_WAIT', 'CONTINUE'
-    region: str, optional
+    region
         Region name to not get it from boto3.Session. (e.g. `us-east-1`)
-    boto3_session : boto3.Session(), optional
-        Boto3 Session. The default boto3 session will be used if boto3_session receive None.
+    boto3_session
+        The default boto3 session will be used if **boto3_session** is ``None``.
 
     Returns
     -------
-    str
         Step ID.
 
     Examples
@@ -1079,14 +1235,14 @@ def submit_spark_step(
     >>> )
 
     """
-    session: boto3.Session = _utils.ensure_session(session=boto3_session)
     step = build_spark_step(
         path=path,
+        args=args,
         deploy_mode=deploy_mode,
         docker_image=docker_image,
         name=name,
         action_on_failure=action_on_failure,
         region=region,
-        boto3_session=session,
+        boto3_session=boto3_session,
     )
-    return submit_steps(cluster_id=cluster_id, steps=[step], boto3_session=session)[0]
+    return submit_steps(cluster_id=cluster_id, steps=[step], boto3_session=boto3_session)[0]

@@ -1,75 +1,235 @@
 Install
 =======
 
-**AWS Data Wrangler** runs with Python ``3.6``, ``3.7``, ``3.8`` and ``3.9``
+**AWS SDK for pandas** runs on Python ``3.11``, ``3.12``, ``3.13``, ``3.14``, and ``3.15``
 and on several platforms (AWS Lambda, AWS Glue Python Shell, EMR, EC2,
 on-premises, Amazon SageMaker, local, etc).
 
-Some good practices for most of the methods below are:
+Some good practices to follow for options below are:
 
-  - Use new and individual Virtual Environments for each project (`venv <https://docs.python.org/3/library/venv.html>`_).
-  - On Notebooks, always restart your kernel after installations.
-
-.. note:: If you want to use ``awswrangler`` for connecting to Microsoft SQL Server, some additional configuration is needed. Please have a look at the corresponding section below.
+- Use new and isolated Virtual Environments for each project (`venv <https://docs.python.org/3/library/venv.html>`_).
+- On Notebooks, always restart your kernel after installations.
 
 PyPI (pip)
 ----------
 
     >>> pip install awswrangler
 
+    >>> # Optional modules are installed with:
+    >>> pip install 'awswrangler[redshift]'
+
 Conda
 -----
 
     >>> conda install -c conda-forge awswrangler
 
+At scale
+---------
+
+AWS SDK for pandas can also run your workflows at scale by leveraging `modin <https://modin.readthedocs.io/en/stable/>`_ and `ray <https://www.ray.io/>`_.
+
+    >>> pip install "awswrangler[modin,ray]"
+
+As a result existing scripts can run on significantly larger datasets with no code rewrite.
+
+Optional dependencies
+---------------------
+
+Starting version 3.0, some ``awswrangler`` modules are optional and must be installed explicitly using:
+
+    >>> pip install 'awswrangler[optional-module1, optional-module2]'
+
+The optional modules are:
+
+- redshift
+- mysql
+- postgres
+- sqlserver
+- oracle
+- gremlin
+- sparql
+- opencypher
+- openpyxl
+- opensearch
+- deltalake
+- pyiceberg
+
+Calling these modules without the required dependencies raises an error prompting you to install the missing package.
+
 AWS Lambda Layer
 ----------------
 
-1 - Go to `GitHub's release section <https://github.com/awslabs/aws-data-wrangler/releases>`_
-and download the layer zip related to the desired version.
+Managed Layer
+^^^^^^^^^^^^^^
 
-2 - Go to the AWS Lambda Panel, open the layer section (left side)
+.. note:: There is a one week minimum delay between version release and layers being available in the AWS Lambda console.
+.. warning::
+    Lambda Functions using the layer with a memory size of less than 512MB may be insufficient for some workloads.
+
+AWS SDK for pandas is available as an AWS Lambda Managed layer in all AWS commercial regions.
+
+It can be accessed in the AWS Lambda console directly:
+
+.. image:: _static/aws_lambda_managed_layer.png
+  :width: 400
+  :alt: AWS Managed Lambda Layer
+
+Or via its ARN: ``arn:aws:lambda:<region>:336392948345:layer:AWSSDKPandas-Python<python-version>:<layer-version>``.
+
+For example: ``arn:aws:lambda:us-east-1:336392948345:layer:AWSSDKPandas-Python38:1``.
+
+The full list of ARNs is available `here <layers.rst>`__.
+
+Layer ARNs can also be obtained from SSM public parameters.
+
+**Console:**
+
+.. image:: _static/ssm_public_parameters.png
+  :alt: SSM Public Parameters
+
+**CLI:**
+Find all layers for a version of the library.
+
+.. code-block:: sh
+
+    aws ssm describe-parameters --parameter-filters "Key=Name, Option=BeginsWith, Values=/aws/service/aws-sdk-pandas/3.19.0/"
+
+**CDK:**
+
+.. code-block:: python
+
+    sdk_for_pandas_layer_arn = ssm.StringParameter.from_string_parameter_attributes(self, "MyValue",
+      parameter_name="/aws/service/aws-sdk-pandas/3.19.0/py3.13/x86_64/layer-arn"
+    ).string_value
+
+Custom Layer
+^^^^^^^^^^^^^^
+
+You can also create your own Lambda layer with these instructions:
+
+1 - Go to `GitHub's release section <https://github.com/aws/aws-sdk-pandas/releases>`_
+and download the zipped layer for to the desired version. Alternatively, you can download the zip from the `public artifacts bucket <https://aws-sdk-pandas.readthedocs.io/en/latest/install.html#public-artifacts>`_.
+
+2 - Go to the AWS Lambda console, open the layer section (left side)
 and click **create layer**.
 
-3 - Set name and python version, upload your fresh downloaded zip file
-and press **create** to create the layer.
+3 - Set name and python version, upload your downloaded zip file
+and press **create**.
 
-4 - Go to your Lambda and select your new layer!
+4 - Go to your Lambda function and select your new layer!
+
+Serverless Application Repository (SAR)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+AWS SDK for pandas layers are also available in the `AWS Serverless Application Repository <https://serverlessrepo.aws.amazon.com/applications>`_ (SAR).
+
+The app deploys the Lambda layer version in your own AWS account and region via a CloudFormation stack.
+This option provides the ability to use semantic versions (i.e. library version) instead of Lambda layer versions.
+
+.. list-table:: AWS SDK for pandas Layer Apps
+   :widths: 25 25 50
+   :header-rows: 1
+
+   * - App
+     - ARN
+     - Description
+   * - aws-sdk-pandas-layer-py3-11
+     - arn:aws:serverlessrepo:us-east-1:336392948345:applications/aws-sdk-pandas-layer-py3-11
+     - Layer for ``Python 3.11.x`` runtimes
+   * - aws-sdk-pandas-layer-py3-12
+     - arn:aws:serverlessrepo:us-east-1:336392948345:applications/aws-sdk-pandas-layer-py3-12
+     - Layer for ``Python 3.12.x`` runtimes
+   * - aws-sdk-pandas-layer-py3-13
+     - arn:aws:serverlessrepo:us-east-1:336392948345:applications/aws-sdk-pandas-layer-py3-13
+     - Layer for ``Python 3.13.x`` runtimes
+   * - aws-sdk-pandas-layer-py3-14
+     - arn:aws:serverlessrepo:us-east-1:336392948345:applications/aws-sdk-pandas-layer-py3-14
+     - Layer for ``Python 3.14.x`` runtimes
+
+
+Here is an example of how to create and use the AWS SDK for pandas Lambda layer in your CDK app:
+
+.. code-block:: python
+
+    from aws_cdk import core, aws_sam as sam, aws_lambda
+
+    class AWSSDKPandasApp(core.Construct):
+      def __init__(self, scope: core.Construct, id_: str):
+        super.__init__(scope,id)
+
+        aws_sdk_pandas_layer = sam.CfnApplication(
+          self,
+          "awssdkpandas-layer",
+          location=sam.CfnApplication.ApplicationLocationProperty(
+            application_id="arn:aws:serverlessrepo:us-east-1:336392948345:applications/aws-sdk-pandas-layer-py3-8",
+            semantic_version="3.0.0",  # Get the latest version from https://serverlessrepo.aws.amazon.com/applications
+          ),
+        )
+
+        aws_sdk_pandas_layer_arn = aws_sdk_pandas_layer.get_att("Outputs.WranglerLayer38Arn").to_string()
+        aws_sdk_pandas_layer_version = aws_lambda.LayerVersion.from_layer_version_arn(self, "awssdkpandas-layer-version", aws_sdk_pandas_layer_arn)
+
+        aws_lambda.Function(
+          self,
+          "awssdkpandas-function",
+          runtime=aws_lambda.Runtime.PYTHON_3_8,
+          function_name="sample-awssdk-pandas-lambda-function",
+          code=aws_lambda.Code.from_asset("./src/awssdk-pandas-lambda"),
+          handler='lambda_function.lambda_handler',
+          layers=[aws_sdk_pandas_layer_version]
+        )
 
 AWS Glue Python Shell Jobs
 --------------------------
 
-1 - Go to `GitHub's release page <https://github.com/awslabs/aws-data-wrangler/releases>`_ and download the wheel file
-(.whl) related to the desired version.
+.. note:: Glue Python Shell Python3.9 has version 2.15.1 of awswrangler `baked in <https://aws.amazon.com/blogs/big-data/aws-glue-python-shell-now-supports-python-3-9-with-a-flexible-pre-loaded-environment-and-support-to-install-additional-libraries/>`_. If you need a different version, follow instructions below:
 
-2 - Upload the wheel file to any Amazon S3 location.
+Using pip
+^^^^^^^^^
 
-3 - Go to your Glue Python Shell job and point to the wheel file on S3 in
-the *Python library path* field.
+1 - In the AWS console, open your Glue Python Shell job's *Job details* tab.
 
+2 - Scroll down and expand the *Advanced properties*.
+
+3 - In the *Job parameters* section, add `--additional-python-modules` as *Key* and `awswrangler` as *Value*.
+
+You can also specify optional dependencies or set a version in the *Value* field, e.g. `awswrangler[redshift]==3.9.0`.
+For details, see reference below.
+
+
+Using a Whl file
+^^^^^^^^^^^^^^^^^
+
+1 - Go to `GitHub's release page <https://github.com/aws/aws-sdk-pandas/releases>`_ and download the wheel file
+(.whl) related to the desired version. Alternatively, you can download the wheel from the `public artifacts bucket <https://aws-sdk-pandas.readthedocs.io/en/latest/install.html#public-artifacts>`_.
+
+2 - Upload the wheel file to the Amazon S3 location of your choice.
+
+3 - Go to your Glue Python Shell job and point to the S3 wheel file in
+the *Python library path* field of the *Job details* tab.
 
 `Official Glue Python Shell Reference <https://docs.aws.amazon.com/glue/latest/dg/add-job-python.html#create-python-extra-library>`_
 
 AWS Glue PySpark Jobs
 ---------------------
 
-.. note:: AWS Data Wrangler has compiled dependencies (C/C++) so there is only support for ``Glue PySpark Jobs >= 2.0``.
+.. note:: AWS SDK for pandas has compiled dependencies (C/C++) so support is only available for ``Glue PySpark Jobs >= 2.0``.
 
 Go to your Glue PySpark job and create a new *Job parameters* key/value:
 
 * Key: ``--additional-python-modules``
-* Value: ``pyarrow==2,awswrangler``
+* Value: ``awswrangler``
 
-To install a specific version, set the value for above Job parameter as follows:
+To install a specific version, set the value for the above Job parameter as follows:
 
-* Value: ``pyarrow==2,awswrangler==2.8.0``
+* Value: ``awswrangler==3.19.0``
 
-.. note:: Pyarrow 3 is not currently supported in Glue PySpark Jobs, which is why a previous installation of pyarrow 2 is required.
+If needed, also pin ``pandas`` and ``pyarrow`` to the versions shipped with your Glue version.
 
 `Official Glue PySpark Reference <https://docs.aws.amazon.com/glue/latest/dg/reduced-start-times-spark-etl-jobs.html#reduced-start-times-new-features>`_
 
 Public Artifacts
----------------------
+-----------------
 
 Lambda zipped layers and Python wheels are stored in a publicly accessible S3 bucket for all versions.
 
@@ -81,38 +241,35 @@ Lambda zipped layers and Python wheels are stored in a publicly accessible S3 bu
 
   * Python wheel: ``awswrangler-<version>-py3-none-any.whl``
 
-Here is an example of how to reference the Lambda layer in your CDK app:
+For example: ``s3://aws-data-wrangler-public-artifacts/releases/3.0.0/awswrangler-layer-3.0.0-py3.8.zip``
 
-.. code-block:: python
-
-    wrangler_layer = LayerVersion(
-      self,
-      "wrangler-layer",
-      compatible_runtimes=[Runtime.PYTHON_3_8],
-      code=S3Code(
-        bucket=Bucket.from_bucket_arn(
-            self,
-            "wrangler-bucket",
-            bucket_arn="arn:aws:s3:::aws-data-wrangler-public-artifacts",
-        ),
-        key="releases/2.8.0/awswrangler-layer-2.8.0-py3.8.zip",
-      ),
-      layer_version_name="aws-data-wrangler"
-    )
+You can check the bucket to find the latest version.
 
 Amazon SageMaker Notebook
 -------------------------
 
-Run this command in any Python 3 notebook paragraph and then make sure to
-**restart the kernel** before import the **awswrangler** package.
+Run this command in any Python 3 notebook cell and then make sure to
+**restart the kernel** before importing the **awswrangler** package.
 
     >>> !pip install awswrangler
+
+**Platform compatibility notice:**
+
+``awswrangler>=3.14.0`` defaults to PyArrow 21.0.0+, which requires CMake 3.25+ to build.
+On AL2-V3 notebook instances (CMake 2.8), you have the following options:
+
+* Pin PyArrow to an older version:
+
+    >>> !pip install awswrangler "pyarrow<21"
+
+* Upgrade CMake version to 3.25+
+* Update your notebook instance platform type to AL2023-V1 or later using ``UpdateNotebookInstance``
 
 Amazon SageMaker Notebook Lifecycle
 -----------------------------------
 
-Open SageMaker console, go to the lifecycle section and
-use the follow snippet to configure AWS Data Wrangler for all compatible
+Open the AWS SageMaker console, go to the lifecycle section and
+use the below snippet to configure AWS SDK for pandas for all compatible
 SageMaker kernels (`Reference <https://github.com/aws-samples/amazon-sagemaker-notebook-instance-lifecycle-config-samples/blob/master/scripts/install-pip-package-all-environments/on-start.sh>`_).
 
 .. code-block:: sh
@@ -146,9 +303,7 @@ SageMaker kernels (`Reference <https://github.com/aws-samples/amazon-sagemaker-n
 EMR Cluster
 -----------
 
-Even not being a distributed library,
-AWS Data Wrangler could be a good helper to
-complement Big Data pipelines.
+Despite not being a distributed library, AWS SDK for pandas could be used to complement Big Data pipelines.
 
 - Configure Python 3 as the default interpreter for
   PySpark on your cluster configuration [ONLY REQUIRED FOR EMR < 6]
@@ -187,27 +342,22 @@ complement Big Data pipelines.
         #!/usr/bin/env bash
         set -ex
 
-        sudo pip install pyarrow==2 awswrangler
-
-.. note:: Make sure to freeze the Wrangler version in the bootstrap for productive
-          environments (e.g. awswrangler==2.8.0)
-
-.. note:: Pyarrow 3 is not currently supported in the default EMR image, which is why a previous installation of pyarrow 2 is required.
+        sudo pip install awswrangler
 
 From Source
 -----------
 
-    >>> git clone https://github.com/awslabs/aws-data-wrangler.git
-    >>> cd aws-data-wrangler
+    >>> git clone https://github.com/aws/aws-sdk-pandas.git
+    >>> cd aws-sdk-pandas
     >>> pip install .
 
 
 Notes for Microsoft SQL Server
 ------------------------------
 
-``awswrangler`` is using the `pyodbc <https://github.com/mkleehammer/pyodbc>`_
-for interacting with Microsoft SQL Server. For installing this package you need the ODBC header files,
-which can be installed, for example, with the following commands:
+``awswrangler`` uses `pyodbc <https://github.com/mkleehammer/pyodbc>`_
+for interacting with Microsoft SQL Server. To install this package you need the ODBC header files,
+which can be installed, with the following commands:
 
     >>> sudo apt install unixodbc-dev
     >>> yum install unixODBC-devel
@@ -216,7 +366,7 @@ After installing these header files you can either just install ``pyodbc`` or
 ``awswrangler`` with the ``sqlserver`` extra, which will also install ``pyodbc``:
 
     >>> pip install pyodbc
-    >>> pip install awswrangler[sqlserver]
+    >>> pip install 'awswrangler[sqlserver]'
 
 Finally you also need the correct ODBC Driver for SQL Server. You can have a look at the
 `documentation from Microsoft <https://docs.microsoft.com/sql/connect/odbc/
@@ -225,6 +375,28 @@ to see how they can be installed in your environment.
 
 If you want to connect to Microsoft SQL Server from AWS Lambda, you can build a separate Layer including the
 needed OBDC drivers and `pyobdc`.
+
+If you maintain your own environment, you need to take care of the above steps.
+Because of this limitation usage in combination with Glue jobs is limited and you need to rely on the
+provided `functionality inside Glue itself <https://docs.aws.amazon.com/glue/latest/dg/
+aws-glue-programming-etl-connect.html#aws-glue-programming-etl-connect-jdbc>`_.
+
+
+Notes for Oracle Database
+------------------------------
+
+``awswrangler`` is using the `oracledb <https://github.com/oracle/python-oracledb>`_
+for interacting with Oracle Database. For installing this package you do not need the Oracle Client libraries
+unless you want to use the Thick mode.
+You can have a look at the `documentation from Oracle <https://cx-oracle.readthedocs.io/en/latest/user_guide/
+installation.html#oracle-client-and-oracle-database-interoperability>`_
+to see how they can be installed in your environment.
+
+After installing these client libraries you can either just install ``oracledb`` or
+``awswrangler`` with the ``oracle`` extra, which will also install ``oracledb``:
+
+    >>> pip install oracledb
+    >>> pip install 'awswrangler[oracle]'
 
 If you maintain your own environment, you need to take care of the above steps.
 Because of this limitation usage in combination with Glue jobs is limited and you need to rely on the

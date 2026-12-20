@@ -1,5 +1,7 @@
 """Amazon S3 filesystem abstraction layer (PRIVATE)."""
 
+from __future__ import annotations
+
 import concurrent.futures
 import io
 import itertools
@@ -8,108 +10,59 @@ import math
 import socket
 from contextlib import contextmanager
 from errno import ESPIPE
-from typing import Any, BinaryIO, Dict, Iterator, List, Optional, Set, Tuple, Union, cast
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, BinaryIO, Iterator, cast
 
 import boto3
 from botocore.exceptions import ReadTimeoutError
+from botocore.loaders import Loader
+from botocore.model import ServiceModel
 
 from awswrangler import _utils, exceptions
 from awswrangler._config import apply_configs
-from awswrangler.s3._describe import size_objects
+from awswrangler._distributed import engine
+from awswrangler.s3._describe import _describe_object
+
+if TYPE_CHECKING:
+    from mypy_boto3_s3 import S3Client
+
 
 _logger: logging.Logger = logging.getLogger(__name__)
 
-_S3_RETRYABLE_ERRORS: Tuple[Any, Any, Any] = (socket.timeout, ConnectionError, ReadTimeoutError)
+_S3_RETRYABLE_ERRORS: tuple[Any, Any, Any] = (socket.timeout, ConnectionError, ReadTimeoutError)
 
 _MIN_WRITE_BLOCK: int = 5_242_880  # 5 MB (5 * 2**20)
 _MIN_PARALLEL_READ_BLOCK: int = 5_242_880  # 5 MB (5 * 2**20)
 
-BOTOCORE_ACCEPTED_KWARGS: Dict[str, Set[str]] = {
-    "get_object": {
-        "SSECustomerAlgorithm",
-        "SSECustomerKey",
-        "RequestPayer",
-        "ExpectedBucketOwner",
-    },
-    "copy_object": {
-        "ACL",
-        "Metadata",
-        "ServerSideEncryption",
-        "StorageClass",
-        "SSECustomerAlgorithm",
-        "SSECustomerKey",
-        "SSEKMSKeyId",
-        "SSEKMSEncryptionContext",
-        "Tagging",
-        "RequestPayer",
-        "ExpectedBucketOwner",
-    },
-    "create_multipart_upload": {
-        "ACL",
-        "Metadata",
-        "ServerSideEncryption",
-        "StorageClass",
-        "SSECustomerAlgorithm",
-        "SSECustomerKey",
-        "SSEKMSKeyId",
-        "SSEKMSEncryptionContext",
-        "Tagging",
-        "RequestPayer",
-        "ExpectedBucketOwner",
-    },
-    "upload_part": {
-        "SSECustomerAlgorithm",
-        "SSECustomerKey",
-        "RequestPayer",
-        "ExpectedBucketOwner",
-    },
-    "complete_multipart_upload": {
-        "RequestPayer",
-        "ExpectedBucketOwner",
-    },
-    "put_object": {
-        "ACL",
-        "Metadata",
-        "ServerSideEncryption",
-        "StorageClass",
-        "SSECustomerAlgorithm",
-        "SSECustomerKey",
-        "SSEKMSKeyId",
-        "SSEKMSEncryptionContext",
-        "Tagging",
-        "RequestPayer",
-        "ExpectedBucketOwner",
-    },
-    "list_objects_v2": {
-        "RequestPayer",
-        "ExpectedBucketOwner",
-    },
-    "delete_objects": {
-        "RequestPayer",
-        "ExpectedBucketOwner",
-    },
-    "head_object": {
-        "RequestPayer",
-        "ExpectedBucketOwner",
-    },
-}
+_BOTOCORE_LOADER = Loader()
+_S3_JSON_MODEL = _BOTOCORE_LOADER.load_service_model(service_name="s3", type_name="service-2")
+_S3_SERVICE_MODEL = ServiceModel(_S3_JSON_MODEL, service_name="s3")
 
 
-def get_botocore_valid_kwargs(function_name: str, s3_additional_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+def _snake_to_camel_case(s: str) -> str:
+    return "".join(c.title() for c in s.split("_"))
+
+
+def get_botocore_valid_kwargs(function_name: str, s3_additional_kwargs: dict[str, Any]) -> dict[str, Any]:
     """Filter and keep only the valid botocore key arguments."""
-    return {k: v for k, v in s3_additional_kwargs.items() if k in BOTOCORE_ACCEPTED_KWARGS[function_name]}
+    s3_operation_model = _S3_SERVICE_MODEL.operation_model(_snake_to_camel_case(function_name))
+    allowed_kwargs = s3_operation_model.input_shape.members.keys()  # type: ignore[union-attr]
+    return {k: v for k, v in s3_additional_kwargs.items() if k in allowed_kwargs}
 
 
 def _fetch_range(
-    range_values: Tuple[int, int],
+    range_values: tuple[int, int],
     bucket: str,
     key: str,
-    s3_client: boto3.client,
-    boto3_kwargs: Dict[str, Any],
-) -> Tuple[int, bytes]:
+    s3_client: "S3Client",
+    boto3_kwargs: dict[str, Any],
+    version_id: str | None = None,
+) -> tuple[int, bytes]:
     start, end = range_values
-    _logger.debug("Fetching: s3://%s/%s - Range: %s-%s", bucket, key, start, end)
-    resp: Dict[str, Any] = _utils.try_it(
+    _logger.debug("Fetching: s3://%s/%s - VersionId: %s - Range: %s-%s", bucket, key, version_id, start, end)
+    if version_id:
+        boto3_kwargs["VersionId"] = version_id
+    resp = _utils.try_it(
         f=s3_client.get_object,
         ex=_S3_RETRYABLE_ERRORS,
         base=0.5,
@@ -119,23 +72,23 @@ def _fetch_range(
         Range=f"bytes={start}-{end - 1}",
         **boto3_kwargs,
     )
-    return start, cast(bytes, resp["Body"].read())
+    return start, resp["Body"].read()
 
 
 class _UploadProxy:
-    def __init__(self, use_threads: Union[bool, int]):
+    def __init__(self, use_threads: bool | int):
         self.closed = False
-        self._exec: Optional[concurrent.futures.ThreadPoolExecutor]
-        self._results: List[Dict[str, Union[str, int]]] = []
+        self._exec: concurrent.futures.ThreadPoolExecutor | None
+        self._results: list[dict[str, str | int]] = []
         self._cpus: int = _utils.ensure_cpu_count(use_threads=use_threads)
         if self._cpus > 1:
-            self._exec = concurrent.futures.ThreadPoolExecutor(max_workers=self._cpus)  # pylint: disable=R1732
-            self._futures: List[Any] = []
+            self._exec = concurrent.futures.ThreadPoolExecutor(max_workers=self._cpus)
+            self._futures: list[Any] = []
         else:
             self._exec = None
 
     @staticmethod
-    def _sort_by_part_number(parts: List[Dict[str, Union[str, int]]]) -> List[Dict[str, Union[str, int]]]:
+    def _sort_by_part_number(parts: list[dict[str, str | int]]) -> list[dict[str, str | int]]:
         return sorted(parts, key=lambda k: k["PartNumber"])
 
     @staticmethod
@@ -145,14 +98,12 @@ class _UploadProxy:
         part: int,
         upload_id: str,
         data: bytes,
-        boto3_primitives: _utils.Boto3PrimitivesType,
-        boto3_kwargs: Dict[str, Any],
-    ) -> Dict[str, Union[str, int]]:
+        s3_client: "S3Client",
+        boto3_kwargs: dict[str, Any],
+    ) -> dict[str, str | int]:
         _logger.debug("Upload part %s started.", part)
-        boto3_session: boto3.Session = _utils.boto3_from_primitives(primitives=boto3_primitives)
-        client: boto3.client = _utils.client(service_name="s3", session=boto3_session)
-        resp: Dict[str, Any] = _utils.try_it(
-            f=client.upload_part,
+        resp = _utils.try_it(
+            f=s3_client.upload_part,
             ex=_S3_RETRYABLE_ERRORS,
             base=0.5,
             max_num_tries=6,
@@ -173,8 +124,8 @@ class _UploadProxy:
         part: int,
         upload_id: str,
         data: bytes,
-        boto3_session: boto3.Session,
-        boto3_kwargs: Dict[str, Any],
+        s3_client: "S3Client",
+        boto3_kwargs: dict[str, Any],
     ) -> None:
         """Upload Part."""
         if self._exec is not None:
@@ -186,7 +137,7 @@ class _UploadProxy:
                 part=part,
                 upload_id=upload_id,
                 data=data,
-                boto3_primitives=_utils.boto3_to_primitives(boto3_session=boto3_session),
+                s3_client=s3_client,
                 boto3_kwargs=boto3_kwargs,
             )
             self._futures.append(future)
@@ -198,12 +149,12 @@ class _UploadProxy:
                     part=part,
                     upload_id=upload_id,
                     data=data,
-                    boto3_primitives=_utils.boto3_to_primitives(boto3_session=boto3_session),
+                    s3_client=s3_client,
                     boto3_kwargs=boto3_kwargs,
                 )
             )
 
-    def close(self) -> List[Dict[str, Union[str, int]]]:
+    def close(self) -> list[dict[str, str | int]]:
         """Close the proxy."""
         if self.closed is True:
             return []
@@ -217,7 +168,7 @@ class _UploadProxy:
         return self._sort_by_part_number(parts=self._results)
 
 
-class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attributes
+class _S3ObjectBase(io.RawIOBase):
     """Class to abstract S3 objects as ordinary files."""
 
     def __init__(
@@ -225,20 +176,21 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
         path: str,
         s3_block_size: int,
         mode: str,
-        use_threads: Union[bool, int],
-        s3_additional_kwargs: Optional[Dict[str, str]],
-        boto3_session: Optional[boto3.Session],
-        newline: Optional[str],
-        encoding: Optional[str],
+        use_threads: bool | int,
+        s3_client: "S3Client",
+        s3_additional_kwargs: dict[str, str] | None,
+        newline: str | None,
+        encoding: str | None,
+        version_id: str | None = None,
     ) -> None:
         super().__init__()
         self._use_threads = use_threads
         self._newline: str = "\n" if newline is None else newline
         self._encoding: str = "utf-8" if encoding is None else encoding
         self._bucket, self._key = _utils.parse_path(path=path)
-        self._boto3_session: boto3.Session = _utils.ensure_session(session=boto3_session)
+        self._version_id = version_id
         if mode not in {"rb", "wb", "r", "w"}:
-            raise NotImplementedError("File mode must be {'rb', 'wb', 'r', 'w'}, not %s" % mode)
+            raise NotImplementedError(f"File mode must be {'rb', 'wb', 'r', 'w'}, not {mode}")
         self._mode: str = "rb" if mode is None else mode
         self._one_shot_download: bool = False
         if 0 < s3_block_size < 3:
@@ -251,27 +203,29 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
             self._one_shot_download = True
         self._s3_block_size: int = s3_block_size
         self._s3_half_block_size: int = s3_block_size // 2
-        self._s3_additional_kwargs: Dict[str, str] = {} if s3_additional_kwargs is None else s3_additional_kwargs
-        self._client: boto3.client = _utils.client(service_name="s3", session=self._boto3_session)
+        self._s3_additional_kwargs: dict[str, str] = {} if s3_additional_kwargs is None else s3_additional_kwargs
+        self._client: "S3Client" = s3_client
         self._loc: int = 0
 
         if self.readable() is True:
             self._cache: bytes = b""
             self._start: int = 0
             self._end: int = 0
-            size: Optional[int] = size_objects(
-                path=[path],
-                use_threads=False,
-                boto3_session=self._boto3_session,
+            func = engine.dispatch_func(_describe_object, "python")
+            _, desc = func(
+                s3_client=self._client,
+                path=path,
                 s3_additional_kwargs=self._s3_additional_kwargs,
-            )[path]
+                version_id=version_id,
+            )
+            size: int | None = desc.get("ContentLength", None)
             if size is None:
                 raise exceptions.InvalidArgumentValue(f"S3 object w/o defined size: {path}")
             self._size: int = size
             _logger.debug("self._size: %s", self._size)
             _logger.debug("self._s3_block_size: %s", self._s3_block_size)
         elif self.writable() is True:
-            self._mpu: Dict[str, Any] = {}
+            self._mpu: dict[str, Any] = {}
             self._buffer: io.BytesIO = io.BytesIO()
             self._parts_count: int = 0
             self._size = 0
@@ -279,14 +233,19 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
         else:
             raise RuntimeError(f"Invalid mode: {self._mode}")
 
-    def __enter__(self) -> Union["_S3ObjectBase"]:
+    def __enter__(self) -> "_S3ObjectBase":
         return self
 
-    def __exit__(self, exc_type: Any, exc_value: Any, exc_traceback: Any) -> None:
+    def __exit__(
+        self,
+        exception_type: type[BaseException] | None,
+        exception_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         """Close the context."""
-        _logger.debug("exc_type: %s", exc_type)
-        _logger.debug("exc_value: %s", exc_value)
-        _logger.debug("exc_traceback: %s", exc_traceback)
+        _logger.debug("exc_type: %s", exception_type)
+        _logger.debug("exc_value: %s", exception_value)
+        _logger.debug("exc_traceback: %s", traceback)
         self.close()
 
     def __del__(self) -> None:
@@ -295,7 +254,7 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
 
     def __next__(self) -> bytes:
         """Next line."""
-        out: Union[bytes, None] = self.readline()
+        out: bytes | None = self.readline()
         if not out:
             raise StopIteration
         return out
@@ -307,13 +266,12 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
         return self
 
     @staticmethod
-    def _merge_range(ranges: List[Tuple[int, bytes]]) -> bytes:
+    def _merge_range(ranges: list[tuple[int, bytes]]) -> bytes:
         return b"".join(data for start, data in sorted(ranges, key=lambda r: r[0]))
 
     def _fetch_range_proxy(self, start: int, end: int) -> bytes:
         _logger.debug("Fetching: s3://%s/%s - Range: %s-%s", self._bucket, self._key, start, end)
-        s3_client: boto3.client = _utils.client(service_name="s3", session=self._boto3_session)
-        boto3_kwargs: Dict[str, Any] = get_botocore_valid_kwargs(
+        boto3_kwargs: dict[str, Any] = get_botocore_valid_kwargs(
             function_name="get_object", s3_additional_kwargs=self._s3_additional_kwargs
         )
         cpus: int = _utils.ensure_cpu_count(use_threads=self._use_threads)
@@ -323,13 +281,14 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
                 range_values=(start, end),
                 bucket=self._bucket,
                 key=self._key,
-                s3_client=s3_client,
+                s3_client=self._client,
                 boto3_kwargs=boto3_kwargs,
+                version_id=self._version_id,
             )[1]
-        sizes: Tuple[int, ...] = _utils.get_even_chunks_sizes(
+        sizes: tuple[int, ...] = _utils.get_even_chunks_sizes(
             total_size=range_size, chunk_size=_MIN_PARALLEL_READ_BLOCK, upper_bound=False
         )
-        ranges: List[Tuple[int, int]] = []
+        ranges: list[tuple[int, int]] = []
         chunk_start: int = start
         for size in sizes:
             ranges.append((chunk_start, chunk_start + size))
@@ -342,8 +301,9 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
                         ranges,
                         itertools.repeat(self._bucket),
                         itertools.repeat(self._key),
-                        itertools.repeat(s3_client),
+                        itertools.repeat(self._client),
                         itertools.repeat(boto3_kwargs),
+                        itertools.repeat(self._version_id),
                     )
                 ),
             )
@@ -409,7 +369,7 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
             prune_diff = new_block_end - self._end
             self._cache = self._fetch_range_proxy(new_block_start, self._start) + self._cache[:prune_diff]
         else:
-            raise RuntimeError("Wrangler's cache calculation error.")
+            raise RuntimeError("AWSWrangler's cache calculation error.")
         self._start = new_block_start
         self._end = new_block_end
 
@@ -438,7 +398,7 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
 
     def flush(self, force: bool = False) -> None:
         """Write buffered data to S3."""
-        if self.closed:  # pylint: disable=using-constant-test
+        if self.closed:
             raise RuntimeError("I/O operation on closed file.")
         if self.writable() and self._buffer.closed is False:
             total_size: int = self._buffer.tell()
@@ -446,39 +406,44 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
                 return None
             if total_size == 0:
                 return None
-            _logger.debug("Flushing: %s bytes", total_size)
-            self._mpu = self._mpu or _utils.try_it(
-                f=self._client.create_multipart_upload,
-                ex=_S3_RETRYABLE_ERRORS,
-                base=0.5,
-                max_num_tries=6,
-                Bucket=self._bucket,
-                Key=self._key,
-                **get_botocore_valid_kwargs(
-                    function_name="create_multipart_upload", s3_additional_kwargs=self._s3_additional_kwargs
-                ),
-            )
-            self._buffer.seek(0)
-            for chunk_size in _utils.get_even_chunks_sizes(
-                total_size=total_size, chunk_size=_MIN_WRITE_BLOCK, upper_bound=False
-            ):
-                _logger.debug("chunk_size: %s bytes", chunk_size)
-                self._parts_count += 1
-                self._upload_proxy.upload(
-                    bucket=self._bucket,
-                    key=self._key,
-                    part=self._parts_count,
-                    upload_id=self._mpu["UploadId"],
-                    data=self._buffer.read(chunk_size),
-                    boto3_session=self._boto3_session,
-                    boto3_kwargs=get_botocore_valid_kwargs(
-                        function_name="upload_part", s3_additional_kwargs=self._s3_additional_kwargs
+
+            try:
+                _logger.debug("Flushing: %s bytes", total_size)
+                self._mpu = self._mpu or _utils.try_it(
+                    f=self._client.create_multipart_upload,  # type: ignore[arg-type]
+                    ex=_S3_RETRYABLE_ERRORS,
+                    base=0.5,
+                    max_num_tries=6,
+                    Bucket=self._bucket,
+                    Key=self._key,
+                    **get_botocore_valid_kwargs(
+                        function_name="create_multipart_upload", s3_additional_kwargs=self._s3_additional_kwargs
                     ),
                 )
-            self._buffer.seek(0)
-            self._buffer.truncate(0)
-            self._buffer.close()
-            self._buffer = io.BytesIO()
+                self._buffer.seek(0)
+                for chunk_size in _utils.get_even_chunks_sizes(
+                    total_size=total_size, chunk_size=_MIN_WRITE_BLOCK, upper_bound=False
+                ):
+                    _logger.debug("chunk_size: %s bytes", chunk_size)
+                    self._parts_count += 1
+                    self._upload_proxy.upload(
+                        bucket=self._bucket,
+                        key=self._key,
+                        part=self._parts_count,
+                        upload_id=self._mpu["UploadId"],
+                        data=self._buffer.read(chunk_size),
+                        s3_client=self._client,
+                        boto3_kwargs=get_botocore_valid_kwargs(
+                            function_name="upload_part", s3_additional_kwargs=self._s3_additional_kwargs
+                        ),
+                    )
+            finally:
+                # Ensure that the buffer is cleared (even in the event of an exception) so that
+                # any partial data doesn't get written when close() is called.
+                self._buffer.seek(0)
+                self._buffer.truncate(0)
+                self._buffer.close()
+                self._buffer = io.BytesIO()
         return None
 
     def readable(self) -> bool:
@@ -495,14 +460,14 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
 
     def close(self) -> None:
         """Clean up the cache."""
-        if self.closed:  # pylint: disable=using-constant-test
+        if self.closed:
             return None
         if self.writable():
             _logger.debug("Closing: %s parts", self._parts_count)
             if self._parts_count > 0:
                 self.flush(force=True)
-                parts: List[Dict[str, Union[str, int]]] = self._upload_proxy.close()
-                part_info: Dict[str, List[Dict[str, Any]]] = {"Parts": parts}
+                parts: list[dict[str, str | int]] = self._upload_proxy.close()
+                part_info: dict[str, list[dict[str, Any]]] = {"Parts": parts}
                 _logger.debug("Running complete_multipart_upload...")
                 _utils.try_it(
                     f=self._client.complete_multipart_upload,
@@ -558,7 +523,7 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
         self._loc += len(out)
         return out
 
-    def readline(self, length: Optional[int] = -1) -> bytes:
+    def readline(self, length: int | None = -1) -> bytes:
         """Read until the next line terminator."""
         length = -1 if length is None else length
         end: int = self._loc + self._s3_block_size
@@ -578,11 +543,11 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
             end = self._size if end > self._size else end
             self._fetch(self._loc, end)
 
-    def write(self, data: Union[bytes, bytearray, memoryview]) -> int:  # type: ignore
+    def write(self, data: bytes | bytearray | memoryview) -> int:  # type: ignore[override]
         """Write data to buffer and only upload on close() or if buffer is greater than or equal to _MIN_WRITE_BLOCK."""
         if self.writable() is False:
             raise RuntimeError("File not in write mode.")
-        if self.closed:  # pylint: disable=using-constant-test
+        if self.closed:
             raise RuntimeError("I/O operation on closed file.")
         n: int = self._buffer.write(data)
         self._loc += n
@@ -595,25 +560,29 @@ class _S3ObjectBase(io.RawIOBase):  # pylint: disable=too-many-instance-attribut
 @apply_configs
 def open_s3_object(
     path: str,
-    mode: str,
-    use_threads: Union[bool, int] = False,
-    s3_additional_kwargs: Optional[Dict[str, str]] = None,
+    mode: str = "wb",
+    version_id: str | None = None,
+    use_threads: bool | int = False,
+    s3_additional_kwargs: dict[str, str] | None = None,
     s3_block_size: int = -1,  # One shot download
-    boto3_session: Optional[boto3.Session] = None,
-    newline: Optional[str] = "\n",
-    encoding: Optional[str] = "utf-8",
-) -> Iterator[Union[_S3ObjectBase, io.TextIOWrapper]]:
-    """Return a _S3Object or TextIOWrapper based in the received mode."""
-    s3obj: Optional[_S3ObjectBase] = None
-    text_s3obj: Optional[io.TextIOWrapper] = None
+    boto3_session: boto3.Session | None = None,
+    s3_client: "S3Client" | None = None,
+    newline: str | None = "\n",
+    encoding: str | None = "utf-8",
+) -> Iterator[_S3ObjectBase | io.TextIOWrapper]:
+    """Return a _S3Object or TextIOWrapper based on the received mode."""
+    s3obj: _S3ObjectBase | None = None
+    text_s3obj: io.TextIOWrapper | None = None
+    s3_client = _utils.client(service_name="s3", session=boto3_session) if not s3_client else s3_client
     try:
         s3obj = _S3ObjectBase(
             path=path,
             s3_block_size=s3_block_size,
             mode=mode,
+            version_id=version_id,
             use_threads=use_threads,
+            s3_client=s3_client,
             s3_additional_kwargs=s3_additional_kwargs,
-            boto3_session=boto3_session,
             encoding=encoding,
             newline=newline,
         )

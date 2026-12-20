@@ -45,6 +45,18 @@ class QueryCancelled(Exception):
     """QueryCancelled exception."""
 
 
+class JobNotFinished(Exception):
+    """JobNotFinished exception."""
+
+
+class SessionFailed(Exception):
+    """SessionFailed exception."""
+
+
+class CalculationFailed(Exception):
+    """CalculationFailed exception."""
+
+
 class EmptyDataFrame(Exception):
     """EmptyDataFrame exception."""
 
@@ -111,3 +123,35 @@ class FailedQualityCheck(Exception):
 
 class AlreadyExists(Exception):
     """AlreadyExists."""
+
+
+class S3SelectRequestIncomplete(Exception):
+    """S3SelectRequestIncomplete."""
+
+
+class ResourceDoesNotExist(Exception):
+    """ResourceDoesNotExist."""
+
+
+class InvalidRulesetDefinition(Exception):
+    """InvalidRulesetDefinition."""
+
+
+class PolicyResourceConflict(Exception):
+    """PolicyResourceConflict."""
+
+
+class NotSupported(Exception):
+    """NotSupported."""
+
+
+class TimestreamLoadError(Exception):
+    """TimestreamLoadError exception."""
+
+
+class NeptuneLoadError(Exception):
+    """NeptuneLoadError."""
+
+
+class EMRServerlessJobError(Exception):
+    """EMRServerlessJobError."""
